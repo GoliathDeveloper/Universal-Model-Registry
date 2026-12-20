@@ -1,0 +1,16 @@
+# Build artifacts
+/target
+/crates/*/target
+/dist
+.DS_Store
+*.tmp
+
+# Runtime / local artifacts
+.umr-backups/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log
+
+# Internal design documents / checkpoints (not published)
+/Markdowns/

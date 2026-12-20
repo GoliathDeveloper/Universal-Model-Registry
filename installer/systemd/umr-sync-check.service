@@ -1,0 +1,19 @@
+[Unit]
+Description=UMR background local-sync drift check
+Documentation=file:///usr/share/doc/umr/
+# Runs the bounded CLI command; a slow/unreachable server is self-limited by
+# TimeoutStartSec and cannot hang the timer.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Edit PATH if `umr` is not on the systemd user unit's default PATH.
+ExecStart=%h/.local/bin/umr local check
+# Fail closed: non-zero (drift found) is reported but not fatal for a timer.
+SuccessExitStatus=0 1
+TimeoutStartSec=30
+LogTimestamp=yes
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,65 @@
+{
+  "data": [
+    {
+      "date": "2026-12-18",
+      "model": "example/model-beta",
+      "model_permaslug": "example/model-beta-2026-01-01",
+      "endpoint_id": "ep-synth-alpha-01",
+      "provider_name": "Example Provider Alpha",
+      "usage": 0.0123,
+      "byok_usage_inference": 0,
+      "requests": 4,
+      "prompt_tokens": 3200,
+      "completion_tokens": 800,
+      "reasoning_tokens": 0,
+      "cached_tokens": 400,
+      "workspace_id": "ws-synth-or-0001",
+      "isAggregate": true
+    },
+    {
+      "date": "2026-12-18",
+      "model": "example/model-gamma",
+      "model_permaslug": "example/model-gamma-2026-01-01",
+      "endpoint_id": "ep-synth-beta-01",
+      "provider_name": "Example Provider Beta",
+      "usage": 0,
+      "byok_usage_inference": 0.0215,
+      "requests": 2,
+      "prompt_tokens": 1800,
+      "completion_tokens": 350,
+      "reasoning_tokens": 128,
+      "cached_tokens": null,
+      "workspace_id": "ws-synth-or-0001",
+      "isAggregate": true
+    },
+    {
+      "date": "2026-12-19",
+      "model": "example/model-beta",
+      "model_permaslug": "example/model-beta-2026-01-01",
+      "endpoint_id": "ep-synth-alpha-01",
+      "provider_name": "Example Provider Alpha",
+      "usage": 0.0006504,
+      "byok_usage_inference": 0,
+      "requests": 1,
+      "prompt_tokens": 1500,
+      "completion_tokens": 420,
+      "reasoning_tokens": 64,
+      "cached_tokens": 200,
+      "workspace_id": "ws-synth-or-0002",
+      "isAggregate": true
+    },
+    {
+      "date": "2026-12-19",
+      "model": "example/model-universal",
+      "model_permaslug": "example/model-universal-2026-01-01",
+      "endpoint_id": "ep-synth-gamma-01",
+      "provider_name": "Example Provider Gamma",
+      "usage": 0.0041,
+      "byok_usage_inference": null,
+      "requests": 1,
+      "prompt_tokens": 900,
+      "completion_tokens": 120,
+      "isAggregate": true
+    }
+  ]
+}

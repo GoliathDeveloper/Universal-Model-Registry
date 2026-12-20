@@ -1,0 +1,27 @@
+[package]
+name = "umr-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Loopback local HTTP API + embedded static browser UI for the Universal Model Registry."
+
+[[bin]]
+name = "umr-api"
+path = "src/main.rs"
+
+[dependencies]
+umr-core = { path = "../umr-core", version = "0.1.0" }
+umr-config = { path = "../umr-config", version = "0.1.0" }
+umr-adapters = { path = "../umr-adapters", version = "0.1.0" }
+umr-secrets = { path = "../umr-secrets", version = "0.1.0" }
+umr-usage = { path = "../umr-usage", version = "0.1.0" }
+umr-storage = { path = "../umr-storage", version = "0.1.0" }
+# Local server discovery/telemetry + registry import helpers (umr-providers).
+umr-providers = { path = "../umr-providers", version = "0.1.0" }
+# Reuse the synchronous HTTP/1.1 request parser and response writer (no tokio/axum).
+umr-gateway = { path = "../umr-gateway", version = "0.1.0" }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

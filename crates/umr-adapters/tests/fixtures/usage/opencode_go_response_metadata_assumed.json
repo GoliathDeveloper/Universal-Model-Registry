@@ -1,0 +1,41 @@
+{
+  "id": "chatcmpl_synth_go_0001",
+  "object": "chat.completion",
+  "created": 1766135100,
+  "model": "example-model-alpha",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Synthetic Go response."
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 1200,
+    "completion_tokens": 340,
+    "total_tokens": 1540,
+    "cost": 0.0003864,
+    "opencode": {
+      "billing_source": "subscription_allowance",
+      "list_cost": 0.0003864,
+      "estimated": true,
+      "allowance": {
+        "window": "rolling",
+        "percent": 16,
+        "resetsAt": "2026-12-20T13:47:38.000Z"
+      },
+      "tokens": {
+        "input": 1200,
+        "output": 340,
+        "reasoning": 120,
+        "cache": {
+          "read": 800,
+          "write": 0
+        }
+      }
+    }
+  }
+}

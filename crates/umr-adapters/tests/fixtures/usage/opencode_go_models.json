@@ -1,0 +1,209 @@
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "example-model-alpha",
+      "object": "model",
+      "created": 1797767908,
+      "owned_by": "opencode",
+      "name": "Example Model Alpha",
+      "canonical_id": "example/example-model-alpha",
+      "type": "chat",
+      "family": "example-family",
+      "open_weights": true,
+      "release_date": "2026-12-14",
+      "last_updated": "2026-12-14",
+      "modalities": {
+        "input": ["text", "image/png"],
+        "output": ["text"]
+      },
+      "capabilities": {
+        "tools": {
+          "supported": true
+        },
+        "reasoning": {
+          "supported": true,
+          "effort": ["low", "high", "max"]
+        },
+        "structured_output": true,
+        "temperature": true,
+        "top_p": true,
+        "top_k": true,
+        "system_updates": true,
+        "effort_updates": false
+      },
+      "limit": {
+        "context": 1000000,
+        "output": 384000
+      },
+      "cost": {
+        "text": {
+          "input": {
+            "price": 0.15,
+            "cache": {
+              "read": 0.003
+            }
+          },
+          "output": {
+            "price": 0.6
+          }
+        },
+        "multipliers": [
+          {
+            "when": {
+              "utc_days": {
+                "in": ["mon", "tue", "wed", "thu", "fri"]
+              },
+              "any": [
+                {
+                  "all": [
+                    {
+                      "utc_hours": {
+                        "gte": "01:00"
+                      }
+                    },
+                    {
+                      "utc_hours": {
+                        "lt": "04:00"
+                      }
+                    }
+                  ]
+                },
+                {
+                  "all": [
+                    {
+                      "utc_hours": {
+                        "gte": "06:00"
+                      }
+                    },
+                    {
+                      "utc_hours": {
+                        "lt": "10:00"
+                      }
+                    }
+                  ]
+                }
+              ]
+            },
+            "factor": 2
+          }
+        ]
+      },
+      "api": {
+        "chat-completions": {
+          "base_url": "https://opencode.ai/inference/go/openai/v1",
+          "sdk": {
+            "aisdk": "@ai-sdk/openai-compatible",
+            "opencodeai": "@opencode/ai/providers/openai-compatible"
+          },
+          "compatibility": {
+            "reasoning_field": "reasoning_content"
+          },
+          "capabilities": {
+            "tools": {
+              "choice": ["auto", "none", "required", "tool"],
+              "updates": [],
+              "async": false
+            }
+          }
+        }
+      },
+      "recommended_api": "chat-completions",
+      "go": {
+        "monthly_usage": {
+          "go": 100,
+          "go-plus": 200,
+          "go-teams": 105
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": false,
+        "featured": true
+      }
+    },
+    {
+      "id": "example-model-beta",
+      "object": "model",
+      "created": 1797767908,
+      "owned_by": "opencode",
+      "name": "Example Model Beta",
+      "canonical_id": "example/example-model-beta",
+      "type": "chat",
+      "family": "example-family-fast",
+      "open_weights": true,
+      "release_date": "2026-04-24",
+      "last_updated": "2026-04-24",
+      "modalities": {
+        "input": ["text"],
+        "output": ["text"]
+      },
+      "capabilities": {
+        "tools": {
+          "supported": true
+        },
+        "reasoning": {
+          "supported": false,
+          "effort": []
+        },
+        "structured_output": true,
+        "temperature": true,
+        "top_p": true,
+        "top_k": true,
+        "system_updates": false,
+        "effort_updates": false
+      },
+      "limit": {
+        "context": 256000,
+        "output": 64000
+      },
+      "cost": {
+        "text": {
+          "input": {
+            "price": 0.05,
+            "cache": {
+              "read": 0.001
+            }
+          },
+          "output": {
+            "price": 0.2
+          }
+        },
+        "multipliers": []
+      },
+      "api": {
+        "chat-completions": {
+          "base_url": "https://opencode.ai/inference/go/openai/v1",
+          "sdk": {
+            "aisdk": "@ai-sdk/openai-compatible",
+            "opencodeai": "@opencode/ai/providers/openai-compatible"
+          },
+          "compatibility": {
+            "reasoning_field": "reasoning_content"
+          },
+          "capabilities": {
+            "tools": {
+              "choice": ["auto", "none"],
+              "updates": [],
+              "async": false
+            }
+          }
+        }
+      },
+      "recommended_api": "chat-completions",
+      "go": {
+        "monthly_usage": {
+          "go": 15,
+          "go-plus": 60,
+          "go-teams": 20
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": false,
+        "featured": false
+      },
+      "future_field_unknown_to_parser": {
+        "nested": true
+      }
+    }
+  ]
+}

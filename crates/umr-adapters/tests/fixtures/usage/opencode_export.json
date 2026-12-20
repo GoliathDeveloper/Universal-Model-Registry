@@ -1,0 +1,82 @@
+{
+  "info": {
+    "id": "ses_synth_child_0001",
+    "parentID": "ses_synth_parent_0001",
+    "projectID": "prj_synth_0001",
+    "agent": "explore",
+    "model": {
+      "id": "example-model-beta",
+      "providerID": "openrouter",
+      "variant": "default"
+    },
+    "cost": 0.0006504,
+    "tokens": {
+      "input": 1500,
+      "output": 420,
+      "reasoning": 150,
+      "cache": {
+        "read": 900,
+        "write": 0
+      }
+    },
+    "outcome": "completed",
+    "time": {
+      "created": 1766134860000,
+      "updated": 1766134920000,
+      "busy": 4200,
+      "idle": 18000
+    },
+    "title": "Synthetic child session (title synthetic)",
+    "location": {
+      "directory": "/home/dev/demo-project"
+    }
+  },
+  "messages": [
+    {
+      "id": "msg_synth_u1",
+      "time": {
+        "created": 1766134860000
+      },
+      "text": "Synthetic prompt UMR_PROMPT_CANARY_SYNTHETIC_0004.",
+      "type": "user"
+    },
+    {
+      "id": "msg_synth_a1",
+      "time": {
+        "created": 1766134861000,
+        "firstToken": 1766134861400,
+        "streamed": 1766134863000,
+        "completed": 1766134863200
+      },
+      "type": "assistant",
+      "agent": "explore",
+      "model": {
+        "id": "example-model-beta",
+        "providerID": "openrouter",
+        "variant": "default"
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "Synthetic assistant content UMR_PROMPT_CANARY_SYNTHETIC_0004 (must not be stored).",
+          "time": {
+            "created": 1766134861400,
+            "completed": 1766134863200
+          }
+        }
+      ],
+      "finish": "stop",
+      "rawFinish": "stop",
+      "cost": 0.0006504,
+      "tokens": {
+        "input": 1500,
+        "output": 420,
+        "reasoning": 150,
+        "cache": {
+          "read": 900,
+          "write": 0
+        }
+      }
+    }
+  ]
+}

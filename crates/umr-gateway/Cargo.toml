@@ -1,0 +1,22 @@
+[package]
+name = "umr-gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure model-id -> deployment resolver + routing policies + protocol codecs + HTTP gateway (increment 1-3) for the UMR inference gateway."
+
+[dependencies]
+umr-core = { path = "../umr-core", version = "0.1.0" }
+# Health/telemetry machinery reused by the incremental routers (design §3.3 /
+# §3.2).
+umr-providers = { path = "../umr-providers", version = "0.1.0" }
+# Secret resolution reuses the existing secret store abstraction (design §4
+# auth injection; spec §13). The gateway never stores secrets itself.
+umr-secrets = { path = "../umr-secrets", version = "0.1.0" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+# Blocking HTTP transport for upstream provider calls (mirrors umr-providers).
+# No tokio/axum/hyper: the HTTP listener is std::net::TcpListener.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }

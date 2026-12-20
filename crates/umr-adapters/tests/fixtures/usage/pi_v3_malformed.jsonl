@@ -1,0 +1,8 @@
+{"type":"session","version":3,"id":"33333333-3333-4333-8333-333333333333","timestamp":"2026-12-20T09:04:00.000Z","cwd":"/home/dev/demo-project"}
+{"type":"message","id":"mu000001","parentId":null,"timestamp":"2026-12-20T09:04:01.000Z","message":{"role":"user","content":"Synthetic malformed-case prompt UMR_PROMPT_CANARY_SYNTHETIC_0003.","timestamp":1766135041000}}
+{"type":"message","id":"ma000001","parentId":"mu000001","timestamp":"2026-12-20T09:04:03.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Synthetic answer without usage."}],"api":"openai-completions","provider":"opencode-go","model":"example-model-alpha","stopReason":"stop","timestamp":1766135043000}}
+{"type":"message","id":"ma000002","parentId":"ma000001","timestamp":"2026-12-20T09:04:05.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Synthetic answer with partial usage."}],"api":"openai-completions","provider":"opencode-go","model":"example-model-alpha","usage":{"input":450,"output":90},"stopReason":"interrupted","timestamp":1766135045000,"durationMs":300}}
+{"type":"future_entry_type","id":"fx000001","parentId":"ma000002","timestamp":"2026-12-20T09:04:06.000Z","payload":{"unknown":true}}
+{"type":"compaction","id":"cp000001","parentId":"fx000001","timestamp":"2026-12-20T09:04:07.000Z","summary":"Synthetic compaction summary.","firstKeptEntryId":"ma000001","tokensBefore":900,"usage":{"input":300,"output":40,"cacheRead":0,"cacheWrite":0,"totalTokens":340}}
+{"type":"message","id":"broken000","parentId":"cp000001","timestamp":
+not-json-junk-line

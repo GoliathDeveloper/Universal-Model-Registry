@@ -1,0 +1,17 @@
+[package]
+name = "umr-usage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Canonical provider-agnostic usage ledger types, capability contract and ingestion logic."
+
+[dependencies]
+umr-core = { path = "../umr-core", version = "0.1.0" }
+umr-secrets = { path = "../umr-secrets", version = "0.1.0" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+# Blocking HTTP transport for the real provider billing client (OR-6).
+# rustls keeps us off system OpenSSL; blocking avoids needing a runtime handle.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }

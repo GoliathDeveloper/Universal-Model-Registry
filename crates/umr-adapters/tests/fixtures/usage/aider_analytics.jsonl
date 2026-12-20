@@ -1,0 +1,3 @@
+{"event":"message_send","properties":{"model":"openrouter/example/model-beta","prompt_tokens":1200,"completion_tokens":340,"cost":0.0006504,"stream":true,"edit_format":"diff","anonymous_id":"anon_synth_0001"},"timestamp":"2026-12-20T09:25:00.000Z"}
+{"event":"message_send","properties":{"model":"ollama/example-local-model","prompt_tokens":900,"completion_tokens":210,"stream":false,"edit_format":"whole","anonymous_id":"anon_synth_0001"},"timestamp":"2026-12-20T09:26:00.000Z"}
+{"event":"launched","properties":{"anonymous_id":"anon_synth_0001","version":"synthetic-aider-0.0","python_version":"3.12"},"timestamp":"2026-12-20T09:24:00.000Z"}

@@ -1,0 +1,18 @@
+[package]
+name = "umr-secrets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Secret reference resolution and a pluggable secret store for UMR."
+
+[dependencies]
+umr-core = { path = "../umr-core", version = "0.1.0" }
+thiserror = { workspace = true }
+
+[features]
+# Opt-in macOS Keychain backend (`KeychainSecretStore`). Default-off so the
+# default build/tests never touch the keychain. No new dependencies: it shells
+# out to the system `security` CLI. Kept gated by `target_os = "macos"` inside
+# the module.
+keychain = []

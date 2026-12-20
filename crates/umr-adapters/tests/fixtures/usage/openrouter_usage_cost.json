@@ -1,0 +1,23 @@
+{
+  "id": "gen_synth_openrouter_0001",
+  "object": "chat.completion",
+  "created": 1766135160,
+  "model": "example/model-beta",
+  "provider": "OpenRouter",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Synthetic OpenRouter response."
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 1500,
+    "completion_tokens": 420,
+    "total_tokens": 1920,
+    "cost": 0.0006504
+  }
+}

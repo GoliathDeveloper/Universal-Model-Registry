@@ -1,0 +1,11 @@
+{
+  "name": "umr-usage-telemetry",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone Pi extension that emits structural usage telemetry to the local UMR API (Inc-3b).",
+  "main": "index.js",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}

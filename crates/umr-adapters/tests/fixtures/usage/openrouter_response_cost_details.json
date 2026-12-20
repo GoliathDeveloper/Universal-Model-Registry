@@ -1,0 +1,43 @@
+{
+  "id": "gen-synth-or-response-0005",
+  "object": "chat.completion",
+  "created": 1766135160,
+  "model": "example/model-beta",
+  "provider": "OpenRouter",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "UMR_PROMPT_CANARY_SYNTHETIC_openrouter_response_cost_details"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 1500,
+    "completion_tokens": 420,
+    "total_tokens": 1920,
+    "prompt_tokens_details": {
+      "cached_tokens": 200,
+      "cache_write_tokens": 300,
+      "audio_tokens": 0
+    },
+    "completion_tokens_details": {
+      "reasoning_tokens": 64
+    },
+    "cost": 0.0006504,
+    "cost_details": {
+      "upstream_inference_cost": 0.0123,
+      "upstream_inference_input_cost": 0.008,
+      "upstream_inference_output_cost": 0.0035
+    },
+    "is_byok": true,
+    "deferred_tools_details": {
+      "turns": 3,
+      "prompt_tokens": 2600,
+      "completion_tokens": 500,
+      "total_tokens": 3100
+    }
+  }
+}

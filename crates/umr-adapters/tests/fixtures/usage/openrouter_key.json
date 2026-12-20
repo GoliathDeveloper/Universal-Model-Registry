@@ -1,0 +1,32 @@
+{
+  "data": {
+    "label": "umr-synthetic-key-label",
+    "limit": 50.0,
+    "limit_remaining": 17.25,
+    "limit_reset": "monthly",
+    "usage": 32.75,
+    "usage_daily": 1.25,
+    "usage_weekly": 8.5,
+    "usage_monthly": 32.75,
+    "byok_usage": 4.0,
+    "byok_usage_daily": 0.5,
+    "byok_usage_weekly": 1.5,
+    "byok_usage_monthly": 4.0,
+    "is_free_tier": false,
+    "is_management_key": false,
+    "is_provisioning_key": false,
+    "include_byok_in_limit": false,
+    "budgets": [
+      { "id": "budget-synth-0001", "limit": 20.0, "remaining": 12.0, "reset": "monthly" }
+    ],
+    "effective_budget": { "limit": 20.0, "remaining": 12.0 },
+    "organization_id": null,
+    "workspace_id": "ws-synth-or-0001",
+    "allowed_data_regions": ["us"],
+    "data_policy": { "training": false, "retention_days": 0 },
+    "expires_at": null,
+    "rate_limit": 60,
+    "free_model_daily_requests": 0,
+    "creator_user_id": null
+  }
+}

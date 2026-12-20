@@ -1,0 +1,37 @@
+[package]
+name = "umr-adapters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Agent detection, import and synchronisation adapters for UMR."
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+toml = { workspace = true }
+thiserror = { workspace = true }
+
+# Read-only SQLite access for the OpenCode usage adapter (session + message
+# tables). Same version/features as umr-storage so the workspace shares one
+# bundled SQLite build.
+rusqlite = { version = "0.32", default-features = false, features = ["bundled"] }
+
+# Read-only access to the canonical registry types (Registry / Provider /
+# SecretRef / SecretStore / Authentication). The sync planner only *reads* the
+# registry, so this is a clean one-directional dependency.
+umr-core = { path = "../umr-core", version = "0.1.0" }
+
+# Canonical usage telemetry contracts (UsageEvent, capability declarations,
+# adapter traits, compatibility/health types) consumed by the usage adapters in
+# `src/usage/`. Read-only dependency: `umr-adapters` never owns usage schema.
+umr-usage = { path = "../umr-usage", version = "0.1.0" }
+
+# Integration tests (tests/*.rs) are a separate crate, so they need their own
+# dependency to construct the `Registry` / `Provider` values the sync entry
+# points at. `umr_core` is already a build dependency; declaring it again here
+# only makes it reachable from the integration-test crate. The sync source
+# files themselves are never touched.
+[dev-dependencies]
+umr-core = { path = "../umr-core", version = "0.1.0" }

@@ -1,0 +1,20 @@
+[package]
+name = "umr-providers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Protocol driver descriptors and provider health for UMR."
+
+[dependencies]
+umr-core = { path = "../umr-core", version = "0.1.0" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# Error type for local-server discovery (Milestone: local/network provider support).
+thiserror = { workspace = true }
+# HTTP transport for the real provider health connector (Milestone 2).
+# rustls keeps us off system OpenSSL; blocking avoids needing a runtime handle.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+
+[dev-dependencies]
+serde_json = { workspace = true }

@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>UMR — Universal Model Registry</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <script>
+    // Separate native Settings window loads the UI with #settings-window.
+    // Tag <body> before the shell paints so there is no sidebar flash.
+    if (location.hash === "#settings-window") document.body.classList.add("settings-window");
+  </script>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Sidebar">
+      <div class="sidebar-header" data-tauri-drag-region="deep">
+        <div class="wordmark" data-tauri-drag-region>
+          <span class="wordmark-title" data-tauri-drag-region>UMR</span>
+          <span class="wordmark-sub" data-tauri-drag-region>Universal Model Registry</span>
+        </div>
+      </div>
+      <nav id="tabs" class="sidebar-nav" aria-label="Sections">
+        <div class="nav-group">
+          <div class="nav-heading">Overview</div>
+          <button data-tab="dashboard" class="nav-item active" title="Dashboard">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="7.5" height="7.5" rx="1.6"/>
+              <rect x="13.5" y="3" width="7.5" height="7.5" rx="1.6"/>
+              <rect x="3" y="13.5" width="7.5" height="7.5" rx="1.6"/>
+              <rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.6"/>
+            </svg>
+            <span>Dashboard</span>
+          </button>
+          <button data-tab="stats" class="nav-item" title="Stats">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 20V4"/>
+              <path d="M4 20h16"/>
+              <rect x="7" y="11" width="3" height="6" rx="0.8"/>
+              <rect x="12" y="7" width="3" height="10" rx="0.8"/>
+              <rect x="17" y="13" width="3" height="4" rx="0.8"/>
+            </svg>
+            <span>Stats</span>
+          </button>
+          <button data-tab="usage" class="nav-item" title="Usage">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 20V4"/>
+              <path d="M4 20h16"/>
+              <path d="M8 15.5l3.4-4.2 2.9 2.4 4.2-5.2"/>
+              <circle cx="18.5" cy="8.5" r="1.5"/>
+            </svg>
+            <span>Usage</span>
+          </button>
+        </div>
+        <div class="nav-group">
+          <div class="nav-heading">Registry</div>
+          <button data-tab="providers" class="nav-item" title="Providers">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="6" rx="1.5"/>
+              <rect x="3" y="14" width="18" height="6" rx="1.5"/>
+              <path d="M7 7h.01M7 17h.01"/>
+            </svg>
+            <span>Providers</span>
+          </button>
+          <button data-tab="models" class="nav-item" title="Models">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3 20.5 7.5v9L12 21l-8.5-4.5v-9L12 3Z"/>
+              <path d="M12 12 20.5 7.5M12 12 3.5 7.5M12 12v9"/>
+            </svg>
+            <span>Models</span>
+          </button>
+          <button data-tab="deployments" class="nav-item" title="Deployments">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9"/>
+              <path d="m10 8.5 5 3.5-5 3.5v-7Z"/>
+            </svg>
+            <span>Deployments</span>
+          </button>
+          <button data-tab="profiles" class="nav-item" title="Profiles">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 7h10M18 7h2M4 17h2M10 17h10M4 12h4M12 12h8"/>
+              <circle cx="16" cy="7" r="2"/>
+              <circle cx="8" cy="17" r="2"/>
+              <circle cx="10" cy="12" r="2"/>
+            </svg>
+            <span>Profiles</span>
+          </button>
+        </div>
+        <div class="nav-group">
+          <div class="nav-heading">Agents</div>
+          <button data-tab="agents" class="nav-item" title="Agents">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="6" y="6" width="12" height="12" rx="2"/>
+              <path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/>
+              <rect x="10" y="10" width="4" height="4" rx="1"/>
+            </svg>
+            <span>Agents</span>
+          </button>
+          <button data-tab="import" class="nav-item" title="Import &amp; Discovery">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3v11M8 10.5l4 3.5 4-3.5"/>
+              <path d="M4 15v3.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V15"/>
+            </svg>
+            <span>Import &amp; Discovery</span>
+          </button>
+          <button data-tab="sync" class="nav-item" title="Sync History">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M20 12a8 8 0 1 1-2.6-5.9"/>
+              <path d="M20 4v4h-4"/>
+              <path d="M12 8v4l1.8 2.2" stroke-width="1.5"/>
+            </svg>
+            <span>Sync History</span>
+          </button>
+        </div>
+        <div class="nav-group">
+          <div class="nav-heading">Inference</div>
+          <button data-tab="gateway" class="nav-item" title="Gateway">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9"/>
+              <path d="M3 12h18M12 3c2.5 2.4 3.8 5.4 3.8 9S14.5 18.6 12 21c-2.5-2.4-3.8-5.4-3.8-9S9.5 5.4 12 3Z"/>
+            </svg>
+            <span>Gateway</span>
+          </button>
+        </div>
+        <div class="nav-group">
+          <div class="nav-heading">System</div>
+          <button data-tab="settings" class="nav-item" title="Settings">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3"/>
+              <path d="M12 2.8v2.1M12 19.1v2.1M4.5 7.2l1.8 1.1M17.7 15.7l1.8 1.1M4.5 16.8l1.8-1.1M17.7 8.3l1.8-1.1M9.4 4.4l1 1.8M13.6 17.8l1 1.8M9.4 19.6l1-1.8M13.6 6.2l1-1.8"/>
+            </svg>
+            <span>Settings</span>
+          </button>
+        </div>
+      </nav>
+      <div class="sidebar-footer">
+        <span class="sidebar-status"><span class="status-dot" aria-hidden="true"></span>Loopback only · 127.0.0.1</span>
+      </div>
+    </aside>
+    <div class="main">
+      <header class="topbar" data-tauri-drag-region="deep">
+        <span id="topbar-title" class="topbar-title" data-tauri-drag-region>Dashboard</span>
+        <span id="connection" class="pill pill-muted">loopback API</span>
+      </header>
+      <main id="view" class="view">
+        <p class="state">Loading…</p>
+      </main>
+      <footer class="footer">
+        <span>Credentials are shown as references only (<code>store:key</code>) — raw secret values are never returned.</span>
+      </footer>
+    </div>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>

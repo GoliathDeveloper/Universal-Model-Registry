@@ -1,0 +1,44 @@
+{
+  "source": "synthetic-open-code-schema-drift-v1",
+  "note": "Limited/drifted fields: no token columns on session row; message.data lacks cost/tokens/model/time.completed; unknown fields present; message content must be ignored.",
+  "sessions": [
+    {
+      "id": "ses_synth_drift_0001",
+      "project_id": "prj_synth_0001",
+      "parent_id": null,
+      "directory": "/home/dev/demo-project",
+      "agent": "build",
+      "model": "{\"id\":\"example-model-alpha\",\"providerID\":\"opencode-go\"}",
+      "time_created": 1766135000000,
+      "time_updated": 1766135010000,
+      "future_column": {
+        "nested": true
+      }
+    }
+  ],
+  "messages": [
+    {
+      "id": "msg_synth_drift_a1",
+      "session_id": "ses_synth_drift_0001",
+      "data": {
+        "role": "assistant",
+        "agent": "build",
+        "modelID": "example-model-alpha",
+        "providerID": "opencode-go",
+        "time": {
+          "created": 1766135001000
+        },
+        "content": "UMR_PROMPT_CANARY_SYNTHETIC_0006 unknown-shape content must never be stored.",
+        "unknown_usage_alias": "not-a-recognized-token-object"
+      }
+    },
+    {
+      "id": "msg_synth_drift_u1",
+      "session_id": "ses_synth_drift_0001",
+      "data": {
+        "role": "user",
+        "summary": "Synthetic prompt summary, content ignored."
+      }
+    }
+  ]
+}

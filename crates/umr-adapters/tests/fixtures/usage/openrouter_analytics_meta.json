@@ -1,0 +1,27 @@
+{
+  "data": {
+    "metrics": [
+      { "name": "total_usage", "display_label": "Total usage", "is_rate": false, "display_format": "currency" },
+      { "name": "credits_usage", "display_label": "Credits usage", "is_rate": false, "display_format": "currency" },
+      { "name": "byok_usage", "display_label": "BYOK usage", "is_rate": false, "display_format": "currency" },
+      { "name": "request_count", "display_label": "Requests", "is_rate": false, "display_format": "number" },
+      { "name": "cache_hit_rate", "display_label": "Cache hit rate", "is_rate": true, "display_format": "percent" }
+    ],
+    "dimensions": [
+      { "name": "model", "display_label": "Model" },
+      { "name": "provider", "display_label": "Provider" },
+      { "name": "workspace", "display_label": "Workspace" }
+    ],
+    "operators": [
+      { "name": "eq", "value_type": "string" },
+      { "name": "in", "value_type": "string_array" },
+      { "name": "gte", "value_type": "number" }
+    ],
+    "granularities": [
+      { "name": "hour", "display_label": "Hour" },
+      { "name": "day", "display_label": "Day" },
+      { "name": "week", "display_label": "Week" },
+      { "name": "month", "display_label": "Month" }
+    ]
+  }
+}

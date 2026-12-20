@@ -1,0 +1,34 @@
+[package]
+name = "umr-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Command-line interface for the Universal Model Registry."
+
+[[bin]]
+name = "umr"
+path = "src/main.rs"
+
+[features]
+# Opt-in proxy that enables the `keychain` feature of `umr-secrets` (and thus
+# the `KeychainSecretStore` macOS backend). Left off by default so that the
+# default build and tests never touch a keychain; downstream code gates every
+# keychain reference on `#[cfg(all(feature = "keychain", target_os = "macos"))]`.
+keychain = ["umr-secrets/keychain"]
+
+[dependencies]
+umr-adapters = { path = "../umr-adapters", version = "0.1.0" }
+umr-core = { path = "../umr-core", version = "0.1.0" }
+umr-config = { path = "../umr-config", version = "0.1.0" }
+umr-gateway = { path = "../umr-gateway", version = "0.1.0" }
+umr-models = { path = "../umr-models", version = "0.1.0" }
+umr-providers = { path = "../umr-providers", version = "0.1.0" }
+umr-secrets = { path = "../umr-secrets", version = "0.1.0", features = ["keychain"] }
+umr-storage = { path = "../umr-storage", version = "0.1.0" }
+umr-usage = { path = "../umr-usage", version = "0.1.0" }
+clap = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

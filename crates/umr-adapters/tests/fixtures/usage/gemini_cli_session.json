@@ -1,0 +1,49 @@
+{
+  "sessionId": "gemini-synth-session-0001",
+  "projectHash": "a1b2c3d4e5f60718",
+  "startTime": "2026-12-20T09:20:00.000Z",
+  "lastUpdated": "2026-12-20T09:22:00.000Z",
+  "cwd": "/home/dev/demo-project",
+  "messages": [
+    {
+      "id": "g0000001",
+      "timestamp": "2026-12-20T09:20:00.000Z",
+      "type": "user",
+      "content": "Synthetic prompt UMR_PROMPT_CANARY_SYNTHETIC_0009."
+    },
+    {
+      "id": "g0000002",
+      "timestamp": "2026-12-20T09:20:04.000Z",
+      "type": "gemini",
+      "content": "Synthetic Gemini answer with complete token fields.",
+      "model": "gemini-example-pro",
+      "tokens": {
+        "input": 1200,
+        "output": 340,
+        "cached": 800,
+        "thoughts": 120,
+        "tool": 20,
+        "total": 2480
+      }
+    },
+    {
+      "id": "g0000003",
+      "timestamp": "2026-12-20T09:21:10.000Z",
+      "type": "gemini",
+      "content": "Synthetic Gemini answer with missing token subfields.",
+      "model": "gemini-example-flash",
+      "tokens": {
+        "input": 600,
+        "output": 80,
+        "total": 680
+      }
+    },
+    {
+      "id": "g0000004",
+      "timestamp": "2026-12-20T09:22:00.000Z",
+      "type": "gemini",
+      "content": "Synthetic Gemini answer with no tokens object.",
+      "model": "gemini-example-flash"
+    }
+  ]
+}

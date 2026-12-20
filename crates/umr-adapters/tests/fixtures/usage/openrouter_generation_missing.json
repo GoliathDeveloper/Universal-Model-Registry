@@ -1,0 +1,17 @@
+{
+  "data": {
+    "id": "gen-synth-or-partial-0004",
+    "model": "example/model-partial",
+    "tokens_prompt": 10,
+    "total_cost": null,
+    "usage": null,
+    "provider_name": null,
+    "finish_reason": null
+  },
+  "not_found_error": {
+    "error": {
+      "code": 404,
+      "message": "Generation not found"
+    }
+  }
+}

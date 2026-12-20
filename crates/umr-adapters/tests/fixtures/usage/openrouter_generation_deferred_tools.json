@@ -1,0 +1,46 @@
+{
+  "data": {
+    "id": "gen-synth-or-deferred-child-0003",
+    "request_id": "req-synth-or-deferred-0003",
+    "parent_generation_id": "gen-synth-or-deferred-parent-0003",
+    "spawned_by": "tool_search",
+    "created_at": "2026-12-19T14:20:05.000Z",
+    "model": "example/model-universal",
+    "provider_name": "Example Provider Gamma",
+    "provider_responses": [
+      {
+        "provider_name": "Example Provider Gamma",
+        "endpoint_id": "ep-synth-gamma-01",
+        "id": "gen-synth-or-deferred-child-0003",
+        "is_byok": false,
+        "latency": 0.31,
+        "model_permaslug": "example/model-universal-2026-01-01",
+        "status": 200,
+        "routed_service_tier": "standard"
+      }
+    ],
+    "is_byok": false,
+    "tokens_prompt": 900,
+    "tokens_completion": 120,
+    "native_tokens_prompt": 900,
+    "native_tokens_completion": 120,
+    "total_cost": 0.0041,
+    "usage": 0.0041,
+    "deferred_tools_details": {
+      "turns": 5,
+      "prompt_tokens": 4500,
+      "completion_tokens": 600,
+      "total_tokens": 5100
+    },
+    "finish_reason": "tool_calls",
+    "native_finish_reason": "tool_calls",
+    "latency": 0.31,
+    "generation_time": 0.94,
+    "streamed": false,
+    "cancelled": false,
+    "api_type": "chat.completions",
+    "router": "openrouter",
+    "service_tier": "standard",
+    "session_id": "sess-synth-or-0003"
+  }
+}

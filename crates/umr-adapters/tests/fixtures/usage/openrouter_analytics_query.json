@@ -1,0 +1,31 @@
+{
+  "data": {
+    "data": [
+      {
+        "date__day": "2026-12-18",
+        "model": "example/model-beta",
+        "total_usage": "0.0123",
+        "credits_usage": 0.0123,
+        "byok_usage": "0",
+        "request_count": "4"
+      },
+      {
+        "date__day": "2026-12-19",
+        "model": "example/model-gamma",
+        "total_usage": "0.0215",
+        "credits_usage": 0,
+        "byok_usage": "0.0215",
+        "request_count": "2"
+      }
+    ],
+    "metadata": {
+      "query_time_ms": 12.4,
+      "row_count": "2",
+      "truncated": true
+    },
+    "warnings": [
+      { "code": "truncated", "message": "Result set truncated to row limit" }
+    ],
+    "cachedAt": "2026-12-20T00:00:00Z"
+  }
+}

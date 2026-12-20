@@ -1,0 +1,359 @@
+# UMR release workflow — builds, (optionally) signs, checksums and publishes
+# release artifacts for macOS, Linux and Windows.
+#
+# Triggers:
+#   - push of a tag matching v*          -> full build + GitHub Release
+#   - workflow_dispatch                  -> dry-run build (no Release)
+#
+# Signing is OPTIONAL and gracefully skipped when the relevant repository
+# secrets are empty, so dry-run/unsigned builds still produce checksummed
+# artifacts. Secrets are never echoed into logs or artifacts.
+#
+# See installer/release.md for the step-by-step packaging & signing guide.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    # Job-level env exposes optional signing secrets to step `if:` expressions
+    # (`env.X != ''`). Empty secrets are the normal unsigned/dry-run case.
+    env:
+      APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
+      APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+      APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+      APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+      APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+      GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+      GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+      WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
+      WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            artifact: macos
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: linux
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: windows
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Install Rust stable with the matrix target; caching keeps the release
+      # build reasonably fast across runs.
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-release-
+
+      # Full workspace test run before packaging. If the test suite is
+      # temporarily red the build job fails and no release is published.
+      - name: Test workspace
+        if: runner.os != 'Windows'
+        run: cargo test --workspace
+      - name: Test workspace (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: cargo test --workspace
+
+      # --------------------------- Unix build -------------------------------
+      # build-release.sh derives version from Cargo.toml and target triple from
+      # rustc -vV; here we pass the matrix target explicitly.
+      - name: Build and package (macOS/Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          chmod +x installer/scripts/build-release.sh
+          installer/scripts/build-release.sh --target "${{ matrix.target }}"
+
+      # ------------------------- Windows build ------------------------------
+      # PowerShell equivalent of build-release.sh: builds the umr binary,
+      # stages payload and produces umr-<version>-<target>.zip + SHA256SUMS.
+      - name: Build and package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Derive workspace version from root Cargo.toml ([workspace.package]).
+          $inPkg = $false; $version = ""
+          foreach ($line in Get-Content "Cargo.toml") {
+            if ($line -match '^\s*\[workspace\.package\]\s*$') { $inPkg = $true; continue }
+            if ($line -match '^\s*\[') { $inPkg = $false }
+            if ($inPkg -and $line -match '^\s*version\s*=\s*"([^"]+)"') { $version = $Matches[1]; break }
+          }
+          if (-not $version) { throw "could not determine workspace version" }
+          $target = "${{ matrix.target }}"
+          cargo build --release --workspace --target $target
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+
+          $pkg = "umr-$version-$target"
+          $stage = Join-Path "dist" $pkg
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          $bin = Join-Path "target/$target/release" "umr.exe"
+          if (-not (Test-Path $bin)) { throw "built binary not found: $bin" }
+          Copy-Item $bin (Join-Path $stage "umr.exe")
+          Copy-Item "schemas/registry.schema.json" (Join-Path $stage "registry.schema.json")
+          if (Test-Path "installer/README.md") { Copy-Item "installer/README.md" (Join-Path $stage "README.md") }
+          if (Test-Path "LICENSE") { Copy-Item "LICENSE" (Join-Path $stage "LICENSE") }
+          if (Test-Path "Markdowns/06-licensing-and-attribution.md") {
+            Copy-Item "Markdowns/06-licensing-and-attribution.md" (Join-Path $stage "LICENSING.md")
+          }
+
+          $archive = Join-Path "dist" "$pkg.zip"
+          if (Test-Path $archive) { Remove-Item -Force $archive }
+          Compress-Archive -Path $stage -DestinationPath $archive -CompressionLevel Optimal
+
+          $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower()
+          $sums = Join-Path "dist" "SHA256SUMS"
+          if (Test-Path $sums) {
+            Get-Content $sums | Where-Object { $_ -notmatch "  $pkg\.zip$" } | Set-Content $sums
+          }
+          Add-Content -Path $sums -Value "$hash  $pkg.zip"
+          Write-Host "Built $archive ($hash)"
+
+      # ------------------------ macOS signing/notarize ------------------------
+      # Only runs when the Apple signing secrets are configured. Imports the
+      # Developer ID certificate into a temporary keychain, signs with hardened
+      # runtime + timestamp, and notarizes/staples the binary.
+      - name: Sign and notarize (macOS)
+        if: runner.os == 'macOS' && env.APPLE_CERT_P12 != ''
+        shell: bash
+        env:
+          APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+          APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/umr-signing.keychain-db"
+          echo "$APPLE_CERT_P12" | base64 --decode > "$RUNNER_TEMP/umr-cert.p12"
+          security create-keychain -p "$APPLE_CERT_PASSWORD" "$KEYCHAIN"
+          security default-keychain -s "$KEYCHAIN"
+          security unlock-keychain -p "$APPLE_CERT_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/umr-cert.p12" -k "$KEYCHAIN" \
+            -P "$APPLE_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$APPLE_CERT_PASSWORD" "$KEYCHAIN" >/dev/null
+          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk '/Developer ID Application/ {print $2; exit}')"
+          if [ -z "$IDENTITY" ]; then echo "No Developer ID Application identity found" >&2; exit 1; fi
+          BIN="$(find dist -maxdepth 2 -type f -name umr | head -n 1)"
+          codesign --force --options runtime --sign "$IDENTITY" --timestamp "$BIN"
+          codesign -dv --verbose=4 "$BIN" 2>&1 || true
+          xcrun notarytool submit "$BIN" \
+            --apple-id "$APPLE_NOTARY_APPLE_ID" \
+            --team-id "$APPLE_NOTARY_TEAM_ID" \
+            --password "$APPLE_NOTARY_PASSWORD" --wait
+          xcrun stapler staple "$BIN" || true
+          xcrun stapler validate "$BIN" || true
+
+      - name: Skip macOS signing (no secrets)
+        if: runner.os == 'macOS' && env.APPLE_CERT_P12 == ''
+        shell: bash
+        env:
+          APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
+        run: echo "Apple signing secrets not configured; producing unsigned macOS artifact."
+
+      # --------------------------- Linux GPG sign ----------------------------
+      # Optional detached ASCII-armor signature over the tarball.
+      - name: Sign artifact with GPG (Linux)
+        if: runner.os == 'Linux' && env.GPG_PRIVATE_KEY != ''
+        shell: bash
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME"
+          printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --import
+          ARCHIVE="$(find dist -maxdepth 1 -name 'umr-*.tar.gz' | head -n 1)"
+          if [ -z "$ARCHIVE" ]; then echo "no tarball found to sign" >&2; exit 1; fi
+          gpg --batch --yes --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" \
+            --detach-sign --armor --output "$ARCHIVE.asc" "$ARCHIVE"
+          gpg --verify "$ARCHIVE.asc" "$ARCHIVE"
+
+      - name: Skip GPG signing (no secrets)
+        if: runner.os == 'Linux' && env.GPG_PRIVATE_KEY == ''
+        shell: bash
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: echo "GPG_PRIVATE_KEY not configured; producing unsigned Linux artifact."
+
+      # ------------------------- Windows Authenticode ------------------------
+      - name: Sign binary with Authenticode (Windows)
+        if: runner.os == 'Windows' && env.WINDOWS_CERT_PFX != ''
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pfx = Join-Path $env:RUNNER_TEMP "umr-cert.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX))
+          $bin = Get-ChildItem -Path dist -Recurse -Filter "umr.exe" | Select-Object -First 1
+          if (-not $bin) { throw "umr.exe not found" }
+          signtool sign /fd sha256 /tr http://timestamp.digicert.com /td sha256 `
+            /f $pfx /p $env:WINDOWS_CERT_PASSWORD $bin.FullName
+          if ($LASTEXITCODE -ne 0) { throw "signtool sign failed" }
+          signtool verify /pa $bin.FullName
+          if ($LASTEXITCODE -ne 0) { throw "signtool verify failed" }
+          Remove-Item -Force $pfx
+
+          # Re-zip the payload so the archive contains the signed binary, then
+          # refresh SHA256SUMS to match the new zip bytes.
+          $zip = Get-ChildItem dist -Filter "umr-*.zip" | Select-Object -First 1
+          if (-not $zip) { throw "no zip archive found to refresh" }
+          $pkg = [IO.Path]::GetFileNameWithoutExtension($zip.Name)
+          $stage = Join-Path "dist" $pkg
+          Remove-Item -Force $zip.FullName
+          Compress-Archive -Path $stage -DestinationPath $zip.FullName -CompressionLevel Optimal
+          $hash = (Get-FileHash -Algorithm SHA256 $zip.FullName).Hash.ToLower()
+          $sums = Join-Path "dist" "SHA256SUMS"
+          Get-Content $sums | Where-Object { $_ -notmatch "  $($zip.Name)$" } | Set-Content $sums
+          Add-Content -Path $sums -Value "$hash  $($zip.Name)"
+
+      - name: Skip Windows signing (no secrets)
+        if: runner.os == 'Windows' && env.WINDOWS_CERT_PFX == ''
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
+        run: Write-Host "WINDOWS_CERT_PFX not configured; producing unsigned Windows artifact."
+
+      # Recompute checksums after any signing so SHA256SUMS matches the final
+      # artifact bytes. (On Windows, the signing step above already re-zipped
+      # and refreshed SHA256SUMS; on Unix the tarball is re-hashed here.)
+      - name: Refresh checksums
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then
+            rm -f SHA256SUMS
+            for f in umr-*.tar.gz; do [ -f "$f" ] && sha256sum "$f" >> SHA256SUMS; done
+          else
+            rm -f SHA256SUMS
+            for f in umr-*.tar.gz; do [ -f "$f" ] && shasum -a 256 "$f" >> SHA256SUMS; done
+          fi
+          cat SHA256SUMS
+
+      # Self-verify every produced archive before uploading.
+      - name: Verify checksum (macOS/Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in dist/umr-*.tar.gz; do
+            installer/scripts/verify-artifact.sh "$f" --sums dist/SHA256SUMS
+          done
+
+      - name: Verify checksum (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Get-Content "dist/SHA256SUMS" | ForEach-Object {
+            if ($_ -match '^([0-9a-f]{64})  (.+)$') {
+              $expected = $Matches[1]; $name = $Matches[2]
+              $actual = (Get-FileHash -Algorithm SHA256 (Join-Path "dist" $name)).Hash.ToLower()
+              if ($actual -ne $expected) { throw "checksum mismatch for $name" }
+              Write-Host "PASS: $name"
+            }
+          }
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: umr-release-${{ matrix.artifact }}
+          path: |
+            dist/umr-*.tar.gz
+            dist/umr-*.tar.gz.asc
+            dist/umr-*.zip
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    # Only publish on tag pushes (not workflow_dispatch dry runs).
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -la release-assets
+
+      # Aggregate per-platform SHA256SUMS files into one combined file.
+      - name: Combine checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          : > SHA256SUMS.combined
+          for f in SHA256SUMS umr-*.tar.gz umr-*.zip; do
+            if [ -f "$f" ]; then
+              if command -v sha256sum >/dev/null 2>&1; then
+                sha256sum "$f" >> SHA256SUMS.combined
+              else
+                shasum -a 256 "$f" >> SHA256SUMS.combined
+              fi
+            fi
+          done
+          cat SHA256SUMS.combined
+
+      # Creates the GitHub Release for the tag and uploads archives, checksums
+      # and any detached signatures. Uses the automatically provided token.
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" release-assets/* --clobber
+          else
+            gh release create "$TAG_NAME" release-assets/* \
+              --title "UMR $TAG_NAME" \
+              --generate-notes
+          fi

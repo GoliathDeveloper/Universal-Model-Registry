@@ -1,0 +1,19 @@
+{
+  "usage": {
+    "rolling": {
+      "status": "ok",
+      "percent": 16,
+      "resetsAt": "2026-12-20T13:47:38.000Z"
+    },
+    "weekly": {
+      "status": "ok",
+      "percent": 6,
+      "resetsAt": "2026-12-21T00:00:00.000Z"
+    },
+    "monthly": {
+      "status": "ok",
+      "percent": 3,
+      "resetsAt": "2027-01-20T08:45:15.000Z"
+    }
+  }
+}

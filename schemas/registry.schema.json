@@ -1,0 +1,884 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "Agent": {
+      "description": "A supported coding application (OpenCode, Pi, Aider, …).",
+      "properties": {
+        "baseline": {
+          "description": "Optional last-synced baseline hash for drift detection.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "default": true,
+          "description": "Whether UMR is allowed to sync to this agent.",
+          "type": "boolean"
+        },
+        "profile": {
+          "description": "Profile applied to this agent when syncing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sync_mode": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SyncMode"
+            }
+          ],
+          "default": "native",
+          "description": "Preferred integration mode (spec §11.1)."
+        }
+      },
+      "type": "object"
+    },
+    "Authentication": {
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "none"
+              }
+            }
+          },
+          "then": {}
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "bearer"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "secret_ref": {
+                "description": "Reference into an OS credential store or environment variable.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "secret_ref"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "basic"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "secret_ref": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "secret_ref"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "other"
+              }
+            }
+          },
+          "then": {}
+        }
+      ],
+      "description": "Authentication configuration for a provider.",
+      "properties": {
+        "type": {
+          "enum": [
+            "none",
+            "bearer",
+            "basic",
+            "other"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "Capabilities": {
+      "description": "Tri-state capability flags (spec §7.4).",
+      "properties": {
+        "audio": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/TriState"
+            }
+          ],
+          "default": "unknown"
+        },
+        "parallel_tools": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/TriState"
+            }
+          ],
+          "default": "unknown"
+        },
+        "prompt_caching": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/TriState"
+            }
+          ],
+          "default": "unknown"
+        },
+        "reasoning": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/TriState"
+            }
+          ],
+          "default": "unknown"
+        },
+        "streaming": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/TriState"
+            }
+          ],
+          "default": "unknown"
+        },
+        "structured_output": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/TriState"
+            }
+          ],
+          "default": "unknown"
+        },
+        "tools": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/TriState"
+            }
+          ],
+          "default": "unknown"
+        },
+        "vision": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/TriState"
+            }
+          ],
+          "default": "unknown"
+        }
+      },
+      "type": "object"
+    },
+    "DefaultGeneration": {
+      "description": "Default generation parameters applied by the gateway when a chat request omits them. Client-supplied values always take precedence.",
+      "properties": {
+        "max_tokens": {
+          "description": "Default maximum tokens to generate (`> 0` when set).",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "repetition_penalty": {
+          "description": "Repetition penalty (`> 0` when set; `1.0` is neutral).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "temperature": {
+          "description": "Sampling temperature (`>= 0`).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "top_k": {
+          "description": "Top-k sampling (`> 0` when set).",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "top_p": {
+          "description": "Nucleus sampling (`0.0..=1.0`).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Deployment": {
+      "description": "A particular model exposed by a provider.\n\nThis is the \"model + provider + settings\" triple. The same conceptual model can have several deployments, each with its own limits, prices and ids.",
+      "properties": {
+        "available": {
+          "default": true,
+          "description": "Whether the deployment is currently available.",
+          "type": "boolean"
+        },
+        "capabilities": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/Capabilities"
+            }
+          ],
+          "default": {
+            "audio": "unknown",
+            "parallel_tools": "unknown",
+            "prompt_caching": "unknown",
+            "reasoning": "unknown",
+            "streaming": "unknown",
+            "structured_output": "unknown",
+            "tools": "unknown",
+            "vision": "unknown"
+          },
+          "description": "Capability flags — tri-state so \"unknown\" is explicit."
+        },
+        "endpoint_override": {
+          "description": "Optional deployment/endpoint override.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limits": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/Limits"
+            }
+          ],
+          "default": {},
+          "description": "Soft limits for the deployment."
+        },
+        "metadata_source": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MetadataSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Provenance of this deployment's metadata."
+        },
+        "model": {
+          "description": "Key of the conceptual model this deployment serves.",
+          "type": "string"
+        },
+        "model_id": {
+          "description": "Provider-specific model id (e.g. `z-ai/glm-5.3-flash:floor`).",
+          "type": "string"
+        },
+        "options": {
+          "default": null,
+          "description": "Provider-specific options."
+        },
+        "pricing": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Pricing"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Pricing per million tokens, in a currency."
+        },
+        "protocol": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ProtocolId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Wire contract. May override the provider's default protocol."
+        },
+        "provider": {
+          "description": "Key of the provider exposing the model.",
+          "type": "string"
+        },
+        "verified_at": {
+          "description": "Timestamp when the metadata was last verified/refreshed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "model",
+        "model_id",
+        "provider"
+      ],
+      "type": "object"
+    },
+    "Generation": {
+      "description": "Generation defaults for a profile (spec §7.5).",
+      "properties": {
+        "extensions": {
+          "default": null,
+          "description": "Provider-specific extension fields."
+        },
+        "frequency_penalty": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "max_output_tokens": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "presence_penalty": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "reasoning_effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "seed": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "stop": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "temperature": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "top_k": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "top_p": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "GenerationPreference": {
+      "description": "Whether a profile prefers cost or latency.",
+      "enum": [
+        "cheap",
+        "fast",
+        "balanced",
+        "quality"
+      ],
+      "type": "string"
+    },
+    "Limits": {
+      "description": "Context and output token limits. Both are optional and independent.",
+      "properties": {
+        "context_window": {
+          "description": "Full context window, or null when unknown.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_output_tokens": {
+          "description": "Maximum single output, or null when unknown. **Not** equal to the context window in general (spec §7.2).",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "MetadataSource": {
+      "description": "Where a metadata value came from (spec §7.3)."
+    },
+    "Modality": {
+      "description": "Input/output modalities of a model.",
+      "enum": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "type": "string"
+    },
+    "Model": {
+      "description": "A conceptual model identity/family, independent of any single deployment.\n\nA single model may have *many* deployments across providers; each deployment carries its own provider-specific metadata.",
+      "properties": {
+        "architecture": {
+          "description": "Optional architecture metadata.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "description": "Free-form description.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "local_path": {
+          "description": "Optional local model path (for locally hosted models).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "modalities": {
+          "default": [],
+          "description": "Modalities this model family supports.",
+          "items": {
+            "$ref": "#/definitions/Modality"
+          },
+          "type": "array"
+        },
+        "name": {
+          "description": "Human-readable display name.",
+          "type": "string"
+        },
+        "provenance": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MetadataSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Provenance of the most important metadata (spec §7.3)."
+        },
+        "publisher": {
+          "description": "Publisher / organisation, if known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "quantisation": {
+          "description": "Optional quantisation format, e.g. `Q4_K_M`, `IQ4_XS`, `MLX 4-bit`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tags": {
+          "default": [],
+          "description": "User-defined aliases/tags (`coding`, `fast`, `local`, …).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tokenizer": {
+          "description": "Optional tokenizer identifier.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "Pricing": {
+      "description": "Input/output pricing per one million tokens.",
+      "properties": {
+        "cache_read_per_million": {
+          "description": "Cache-read cost per million tokens, if applicable.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "currency": {
+          "description": "Currency code (e.g. `USD`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "input_per_million": {
+          "description": "Input cost per million tokens, or null when unknown.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "output_per_million": {
+          "description": "Output cost per million tokens, or null when unknown.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Profile": {
+      "description": "A named, agent-independent reusable selection of a deployment + defaults.",
+      "properties": {
+        "deployment": {
+          "description": "Key of the primary deployment this profile uses.",
+          "type": "string"
+        },
+        "description": {
+          "description": "Free-form tags and description.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fallbacks": {
+          "default": [],
+          "description": "Optionally configured fallback deployments, tried in order.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "generation": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/Generation"
+            }
+          ],
+          "default": {
+            "extensions": null
+          },
+          "description": "Generation defaults applied when routing through this profile."
+        },
+        "name": {
+          "description": "Human-readable name (`Coding`, `Fast`, `Local`, …).",
+          "type": "string"
+        },
+        "preference": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/GenerationPreference"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Cost / latency preference: `cheap`, `fast`, `balanced`, `quality`."
+        },
+        "requirement": {
+          "description": "Capability the profile requires (e.g. `reasoning`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "deployment",
+        "name"
+      ],
+      "type": "object"
+    },
+    "ProtocolId": {
+      "description": "A protocol driver the registry knows how to talk to.\n\nKept as a newtype over `String` so ids are validated once at the edges and compared cheaply everywhere else.",
+      "type": "string"
+    },
+    "Provider": {
+      "description": "A registered provider: who/what serves models and how to reach it.",
+      "properties": {
+        "authentication": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/Authentication"
+            }
+          ],
+          "default": {
+            "type": "none"
+          },
+          "description": "How to authenticate."
+        },
+        "base_url": {
+          "description": "Base URL of the provider endpoint (includes any `/v1` prefix).",
+          "type": "string"
+        },
+        "created_at": {
+          "description": "When the provider was last created (ISO-8601, optional).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "default": true,
+          "description": "Whether the provider is currently usable. Defaults to enabled.",
+          "type": "boolean"
+        },
+        "kind": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ProviderKind"
+            }
+          ],
+          "default": "hosted",
+          "description": "Whether this is hosted / network / local."
+        },
+        "name": {
+          "description": "Human-readable display name.",
+          "type": "string"
+        },
+        "options": {
+          "default": null,
+          "description": "Optional extra provider-specific options."
+        },
+        "protocol": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ProtocolId"
+            }
+          ],
+          "description": "Wire contract used to talk to the provider."
+        }
+      },
+      "required": [
+        "base_url",
+        "name",
+        "protocol"
+      ],
+      "type": "object"
+    },
+    "ProviderKind": {
+      "description": "Kind of provider: hosted, on the LAN, or local to this machine."
+    },
+    "RegistrySettings": {
+      "description": "Top-level runtime settings for the registry.",
+      "properties": {
+        "auto_sync": {
+          "default": false,
+          "description": "Whether changes are synchronised to agents automatically.",
+          "type": "boolean"
+        },
+        "background_discovery": {
+          "default": false,
+          "description": "Whether background discovery is enabled.",
+          "type": "boolean"
+        },
+        "backup_before_sync": {
+          "default": true,
+          "description": "Whether to back up agent files before a sync.",
+          "type": "boolean"
+        },
+        "default_generation": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/DefaultGeneration"
+            }
+          ],
+          "description": "Default generation settings applied by the gateway when omitted by a request."
+        },
+        "default_profile": {
+          "description": "Default profile applied to agents unless overridden.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "log_level": {
+          "description": "Log verbosity: `error`, `warn`, `info`, `debug` or `trace`.\n\nLoading is lenient: an unknown value is normalised to `\"info\"`. The API validates strictly on `PUT /api/v1/settings`.",
+          "type": "string"
+        },
+        "record_usage_history": {
+          "description": "Whether usage history is recorded (master recording switch).",
+          "type": "boolean"
+        },
+        "save_logs_to_disk": {
+          "description": "Whether logs are persisted to disk.",
+          "type": "boolean"
+        },
+        "usage": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/UsageSettings"
+            }
+          ],
+          "description": "Usage-telemetry retention/ingest settings."
+        }
+      },
+      "type": "object"
+    },
+    "SyncMode": {
+      "description": "How UMR integrates with a given agent (spec §11.1)."
+    },
+    "TriState": {
+      "description": "Whether a feature/deployment relationship holds, fails, or is unknown."
+    },
+    "UsageSettings": {
+      "description": "Usage-telemetry settings (additive, backward compatible).\n\n`record_usage_history` on [`RegistrySettings`] remains the master recording switch; these fields tune retention and ingest behaviour.",
+      "properties": {
+        "capture_provider_cost_metadata": {
+          "description": "Capture provider-reported actual cost metadata via gateway (default true).",
+          "type": "boolean"
+        },
+        "import_agent_sessions": {
+          "description": "Ingest local agent session logs on demand/schedule (default false = opt-in).",
+          "type": "boolean"
+        },
+        "keep_raw_metadata": {
+          "description": "Preserve sanitized raw source metadata JSON (default true).",
+          "type": "boolean"
+        },
+        "retention_days": {
+          "description": "Retention in days for raw event rows; `None` = keep forever.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "snapshot_retention_days": {
+          "default": 365,
+          "description": "Retention for allowance snapshots (default 365 when set).",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "description": "The canonical registry: one map per entity, keyed by stable id.\n\n`BTreeMap` is used so serialisation is deterministic (stable key ordering), which keeps diffs and backups tidy.",
+  "properties": {
+    "agents": {
+      "additionalProperties": {
+        "$ref": "#/definitions/Agent"
+      },
+      "default": {},
+      "description": "Agents, keyed by agent id.",
+      "type": "object"
+    },
+    "deployments": {
+      "additionalProperties": {
+        "$ref": "#/definitions/Deployment"
+      },
+      "default": {},
+      "description": "Deployments, keyed by deployment id.",
+      "type": "object"
+    },
+    "models": {
+      "additionalProperties": {
+        "$ref": "#/definitions/Model"
+      },
+      "default": {},
+      "description": "Conceptual models, keyed by model id.",
+      "type": "object"
+    },
+    "profiles": {
+      "additionalProperties": {
+        "$ref": "#/definitions/Profile"
+      },
+      "default": {},
+      "description": "Profiles, keyed by profile id.",
+      "type": "object"
+    },
+    "providers": {
+      "additionalProperties": {
+        "$ref": "#/definitions/Provider"
+      },
+      "default": {},
+      "description": "Providers, keyed by provider id.",
+      "type": "object"
+    },
+    "schema": {
+      "description": "JSON Schema location for editors (spec §9.2).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "settings": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/RegistrySettings"
+        }
+      ],
+      "default": {
+        "auto_sync": false,
+        "background_discovery": false,
+        "backup_before_sync": true
+      },
+      "description": "Runtime settings."
+    },
+    "version": {
+      "default": 1,
+      "description": "Registry schema version.",
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": "integer"
+    }
+  },
+  "title": "Registry",
+  "type": "object"
+}

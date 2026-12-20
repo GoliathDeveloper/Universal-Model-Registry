@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/umr-core",
+    "crates/umr-config",
+    "crates/umr-providers",
+    "crates/umr-models",
+    "crates/umr-profiles",
+    "crates/umr-secrets",
+    "crates/umr-adapters",
+    "crates/umr-usage",
+    "crates/umr-storage",
+    "crates/umr-cli",
+    "crates/umr-gateway",
+    "crates/umr-api",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT"
+
+[workspace.dependencies]
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+# Parsing
+toml = "0.8"
+# CLI
+clap = { version = "4", features = ["derive"] }
+# Errors
+thiserror = "1"
+
+# Per-crate dependency versions are declared in each crate's Cargo.toml.
+
+[profile.release]
+opt-level = 3
+lto = "thin"

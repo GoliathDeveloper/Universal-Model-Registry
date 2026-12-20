@@ -1,0 +1,173 @@
+{
+  "source": "synthetic-open-code-sqlite-derived-v1",
+  "sessions": [
+    {
+      "id": "ses_synth_parent_0001",
+      "project_id": "prj_synth_0001",
+      "workspace_id": null,
+      "parent_id": null,
+      "slug": "synthetic-parent",
+      "directory": "/home/dev/demo-project",
+      "path": "/home/dev/demo-project",
+      "title": "Synthetic parent session",
+      "version": "1.18.21",
+      "cost": 0.0003864,
+      "tokens_input": 1200,
+      "tokens_output": 340,
+      "tokens_reasoning": 120,
+      "tokens_cache_read": 800,
+      "tokens_cache_write": 0,
+      "agent": "build",
+      "model": {
+        "id": "example-model-alpha",
+        "providerID": "opencode-go",
+        "variant": "default"
+      },
+      "time_created": 1766134800000,
+      "time_updated": 1766134840000
+    },
+    {
+      "id": "ses_synth_child_0001",
+      "project_id": "prj_synth_0001",
+      "workspace_id": null,
+      "parent_id": "ses_synth_parent_0001",
+      "slug": "synthetic-child",
+      "directory": "/home/dev/demo-project",
+      "path": "/home/dev/demo-project",
+      "title": "Synthetic child session",
+      "version": "1.18.21",
+      "cost": 0.0006504,
+      "tokens_input": 1500,
+      "tokens_output": 420,
+      "tokens_reasoning": 150,
+      "tokens_cache_read": 900,
+      "tokens_cache_write": 0,
+      "agent": "explore",
+      "model": {
+        "id": "example-model-beta",
+        "providerID": "openrouter",
+        "variant": "default"
+      },
+      "time_created": 1766134860000,
+      "time_updated": 1766134920000
+    }
+  ],
+  "messages": [
+    {
+      "id": "msg_synth_pu1",
+      "session_id": "ses_synth_parent_0001",
+      "time_created": 1766134800000,
+      "time_updated": 1766134800000,
+      "data": {
+        "role": "user",
+        "time": {
+          "created": 1766134800000
+        },
+        "agent": "build",
+        "model": {
+          "providerID": "opencode-go",
+          "modelID": "example-model-alpha"
+        },
+        "summary": {
+          "title": "Synthetic user turn"
+        }
+      }
+    },
+    {
+      "id": "msg_synth_pa1",
+      "session_id": "ses_synth_parent_0001",
+      "time_created": 1766134802000,
+      "time_updated": 1766134810000,
+      "data": {
+        "parentID": "msg_synth_pu1",
+        "role": "assistant",
+        "mode": "build",
+        "agent": "build",
+        "path": {
+          "cwd": "/home/dev/demo-project",
+          "root": "/home/dev/demo-project"
+        },
+        "cost": 0.0003864,
+        "tokens": {
+          "total": 2340,
+          "input": 1200,
+          "output": 340,
+          "reasoning": 120,
+          "cache": {
+            "write": 0,
+            "read": 800
+          }
+        },
+        "modelID": "example-model-alpha",
+        "providerID": "opencode-go",
+        "time": {
+          "created": 1766134802000,
+          "completed": 1766134810000
+        },
+        "finish": "stop"
+      }
+    },
+    {
+      "id": "msg_synth_cu1",
+      "session_id": "ses_synth_child_0001",
+      "time_created": 1766134860000,
+      "time_updated": 1766134860000,
+      "data": {
+        "role": "user",
+        "time": {
+          "created": 1766134860000
+        },
+        "agent": "explore",
+        "model": {
+          "providerID": "openrouter",
+          "modelID": "example-model-beta"
+        }
+      }
+    },
+    {
+      "id": "msg_synth_ca1",
+      "session_id": "ses_synth_child_0001",
+      "time_created": 1766134861000,
+      "time_updated": 1766134863200,
+      "data": {
+        "parentID": "msg_synth_cu1",
+        "role": "assistant",
+        "mode": "explore",
+        "agent": "explore",
+        "path": {
+          "cwd": "/home/dev/demo-project",
+          "root": "/home/dev/demo-project"
+        },
+        "cost": 0.0006504,
+        "tokens": {
+          "total": 2970,
+          "input": 1500,
+          "output": 420,
+          "reasoning": 150,
+          "cache": {
+            "write": 0,
+            "read": 900
+          }
+        },
+        "modelID": "example-model-beta",
+        "providerID": "openrouter",
+        "time": {
+          "created": 1766134861000,
+          "completed": 1766134863200
+        },
+        "finish": "stop"
+      }
+    }
+  ],
+  "parts": [
+    {
+      "id": "part_synth_0001",
+      "message_id": "msg_synth_ca1",
+      "session_id": "ses_synth_child_0001",
+      "data": {
+        "type": "text",
+        "text": "UMR_PROMPT_CANARY_SYNTHETIC_0005 part content must never be stored."
+      }
+    }
+  ]
+}

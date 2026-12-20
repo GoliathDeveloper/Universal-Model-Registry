@@ -1,0 +1,30 @@
+[package]
+name = "umr-desktop"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT"
+description = "Thin Tauri 2 desktop shell hosting the UMR loopback API and embedded browser UI (M6.6b)."
+publish = false
+
+# Standalone workspace: Tauri's dependency tree is large and must never join the
+# default UMR workspace build/clippy gate. Build explicitly with
+# `--manifest-path crates/umr-desktop/Cargo.toml` (see README.md).
+[workspace]
+
+[[bin]]
+name = "umr-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+umr-api = { path = "../umr-api" }
+clap = { version = "4", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

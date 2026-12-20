@@ -1,0 +1,67 @@
+# UMR desktop (Tauri 2 shell) cross-platform build check.
+#
+# `crates/umr-desktop` is a standalone Cargo workspace (intentionally NOT a
+# member of the root workspace), so the regular workspace CI does not compile
+# it. This workflow runs `cargo check` for the desktop crate on macOS, Linux and
+# Windows to catch platform-gated code (title bar overlay/menu on macOS vs. the
+# decorated-window paths on Linux/Windows) and Tauri system-dependency issues.
+#
+# Triggers:
+#   - push / pull_request touching the desktop shell, the API/UI it embeds, or
+#     this workflow
+#   - workflow_dispatch (manual)
+
+name: Desktop check
+
+on:
+  push:
+    paths:
+      - "crates/umr-desktop/**"
+      - "crates/umr-api/**"
+      - ".github/workflows/desktop.yml"
+  pull_request:
+    paths:
+      - "crates/umr-desktop/**"
+      - "crates/umr-api/**"
+      - ".github/workflows/desktop.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop-check:
+    name: Desktop check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      # Tauri 2 on Linux needs WebKitGTK 4.1 + GTK 3 development headers,
+      # libayatana-appindicator, librsvg and patchelf. macOS (WKWebView) and
+      # Windows (WebView2/MSVC on the runner image) need no extra packages.
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Cache cargo registry & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/umr-desktop -> target
+
+      - name: Cargo check umr-desktop
+        run: cargo check --manifest-path crates/umr-desktop/Cargo.toml
