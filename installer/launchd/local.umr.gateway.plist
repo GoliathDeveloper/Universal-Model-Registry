@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>local.umr.gateway</string>
+
+    <!-- Start at login and keep serving coding agents across app restarts. -->
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+
+    <!-- Standalone inference gateway. Edit the binary path if `umr` is elsewhere. -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/umr</string>
+        <string>serve</string>
+        <string>--host</string>
+        <string>127.0.0.1</string>
+        <string>--port</string>
+        <string>8765</string>
+    </array>
+
+    <key>StandardOutPath</key>
+    <string>/tmp/umr-gateway.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/umr-gateway.err</string>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>

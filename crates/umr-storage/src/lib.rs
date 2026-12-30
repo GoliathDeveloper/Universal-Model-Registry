@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use thiserror::Error;
 
 mod sqlite;
+pub mod usage_sink_bridge;
 pub mod usage_sqlite;
 pub use sqlite::SqliteOperationStore;
 pub use usage_sqlite::SqliteUsageStore;

@@ -24,12 +24,9 @@ use umr_providers::local_http::LocalServerConnector;
 use umr_providers::local_sync::{classify, plan_local_sync};
 use umr_providers::registry_import::import_local_servers;
 // Secrets resolution is handled by `umr-secrets`. The pure helpers are always
-// available; the macOS Keychain backend is only compiled in behind the `keychain`
-// feature and `target_os = "macos"`.
-#[cfg(all(feature = "keychain", target_os = "macos"))]
-use umr_secrets::KeychainSecretStore;
-// Trait scope for `KeychainSecretStore` (keychain build) and for `umr serve`'s
-// `Arc<dyn SecretStoreBackend>`.
+// available; the OS credential-store backends (macOS Keychain, Windows
+// Credential Manager, Linux Secret Service) are selected by
+// `umr_secrets::platform_secret_backend()` behind the `keychain` feature.
 use umr_secrets::SecretStoreBackend;
 use umr_secrets::{redact, resolve_secret, InMemorySecretStore};
 
@@ -152,6 +149,12 @@ pub enum Command {
         /// Allow binding a non-loopback host (remote exposure is opt-in).
         #[arg(long)]
         allow_remote: bool,
+        /// Enable the opt-in decoded-response cache (non-streaming chat).
+        #[arg(long)]
+        cache: bool,
+        /// Enable opt-in request batching (coalesce identical in-flight chat requests).
+        #[arg(long)]
+        batch: bool,
     },
 }
 
@@ -778,7 +781,9 @@ fn run_command(command: Command, path: &Path, json: bool) -> UmrResult<i32> {
             host,
             port,
             allow_remote,
-        } => cmd_serve(path, &host, port, allow_remote).map(|_| 0),
+            cache,
+            batch,
+        } => cmd_serve(path, &host, port, allow_remote, cache, batch).map(|_| 0),
     }
 }
 
@@ -811,7 +816,14 @@ pub fn validate_bind_host(host: &str, allow_remote: bool) -> UmrResult<()> {
 /// **Read-only:** the registry is loaded once and passed to the gateway, which
 /// never writes it (circuit-breaker and round-robin state are in-memory only).
 /// Loopback bind is the default; a non-loopback host requires `--allow-remote`.
-fn cmd_serve(path: &Path, host: &str, port: u16, allow_remote: bool) -> UmrResult<()> {
+fn cmd_serve(
+    path: &Path,
+    host: &str,
+    port: u16,
+    allow_remote: bool,
+    cache: bool,
+    batch: bool,
+) -> UmrResult<()> {
     validate_bind_host(host, allow_remote)?;
     let registry = load_or_new(path)?;
     // Open/migrate the operational SQLite database (usage ledger) alongside
@@ -846,12 +858,24 @@ fn cmd_serve(path: &Path, host: &str, port: u16, allow_remote: bool) -> UmrResul
         })
     };
     let ops_path = umr_storage::resolve_operations_db_path(&home);
-    let _usage_store = umr_storage::SqliteUsageStore::open(&ops_path).map_err(|e| {
+    let usage_store = Arc::new(umr_storage::SqliteUsageStore::open(&ops_path).map_err(|e| {
         umr_core::error::Error::operational(format!(
             "failed to open operational database {}: {e}",
             ops_path.display()
         ))
-    })?;
+    })?);
+    // Persist completed-request events into the shared usage ledger, matching
+    // the desktop-embedded gateway so a standalone `umr serve` service keeps
+    // Stats/history populated.
+    let registry_for_sink = path.to_path_buf();
+    let sink_bridge =
+        umr_storage::usage_sink_bridge::UsageSinkBridge::new(Arc::clone(&usage_store))
+            .with_settings_provider(
+                move || match umr_config::load_registry(&registry_for_sink) {
+                    Ok(reg) => umr_storage::usage_sink_bridge::BridgeSettings::from_registry(&reg),
+                    Err(_) => umr_storage::usage_sink_bridge::BridgeSettings::default(),
+                },
+            );
     let bind_addr = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
     } else {
@@ -862,12 +886,28 @@ fn cmd_serve(path: &Path, host: &str, port: u16, allow_remote: bool) -> UmrResul
     })?;
     println!("umr serve listening on http://{host}:{port}");
     let transport: Arc<dyn ChatTransport> = Arc::new(ReqwestTransport::new());
-    #[cfg(all(feature = "keychain", target_os = "macos"))]
-    let secrets: Arc<dyn SecretStoreBackend> = Arc::new(KeychainSecretStore);
-    #[cfg(not(all(feature = "keychain", target_os = "macos")))]
+    #[cfg(feature = "keychain")]
+    let secrets: Arc<dyn SecretStoreBackend> = umr_secrets::platform_secret_backend();
+    #[cfg(not(feature = "keychain"))]
     let secrets: Arc<dyn SecretStoreBackend> = Arc::new(InMemorySecretStore::new());
-    umr_gateway::serve_with_auth(listener, registry, transport, secrets, remote_auth)
-        .map_err(|e| umr_core::error::Error::operational(format!("gateway server error: {e}")))
+    let options = umr_gateway::GatewayOptions {
+        remote_auth,
+        cache: if cache {
+            Some(umr_gateway::CacheConfig::default())
+        } else {
+            None
+        },
+        batch,
+    };
+    umr_gateway::serve_with_options(
+        listener,
+        registry,
+        transport,
+        secrets,
+        Arc::new(sink_bridge),
+        options,
+    )
+    .map_err(|e| umr_core::error::Error::operational(format!("gateway server error: {e}")))
 }
 
 fn cmd_init(path: &Path, force: bool) -> UmrResult<()> {
@@ -3988,15 +4028,15 @@ fn cmd_secret_remove(store: String, key: String) -> UmrResult<()> {
     Ok(())
 }
 
-/// Persist a secret into the macOS keychain. On a build without the `keychain`
-/// feature (or on non-macos) this returns a friendly operational error — the
-/// two cfg branches are mutually exclusive, so exactly one is compiled in.
+/// Persist a secret into the platform OS credential store (macOS Keychain,
+/// Windows Credential Manager, Linux Secret Service). On a build without the
+/// `keychain` feature this returns a friendly operational error.
 fn write_keychain(key: &str, value: &str) -> UmrResult<()> {
-    #[cfg(all(feature = "keychain", target_os = "macos"))]
+    #[cfg(feature = "keychain")]
     {
-        KeychainSecretStore.write(SecretStore::Keychain, key, value)
+        umr_secrets::platform_secret_backend().write(SecretStore::Keychain, key, value)
     }
-    #[cfg(not(all(feature = "keychain", target_os = "macos")))]
+    #[cfg(not(feature = "keychain"))]
     {
         let _ = (key, value);
         Err(umr_core::error::Error::operational(
@@ -4005,14 +4045,14 @@ fn write_keychain(key: &str, value: &str) -> UmrResult<()> {
     }
 }
 
-/// Resolve a secret from the macOS keychain. Falls back to a friendly
-/// operational error when the `keychain` feature is not enabled.
+/// Resolve a secret from the platform OS credential store. Falls back to a
+/// friendly operational error when the `keychain` feature is not enabled.
 fn read_keychain(r: &SecretRef) -> UmrResult<String> {
-    #[cfg(all(feature = "keychain", target_os = "macos"))]
+    #[cfg(feature = "keychain")]
     {
-        resolve_secret(&KeychainSecretStore, r)
+        resolve_secret(umr_secrets::platform_secret_backend().as_ref(), r)
     }
-    #[cfg(not(all(feature = "keychain", target_os = "macos")))]
+    #[cfg(not(feature = "keychain"))]
     {
         let _ = r;
         Err(umr_core::error::Error::operational(
@@ -4021,14 +4061,14 @@ fn read_keychain(r: &SecretRef) -> UmrResult<String> {
     }
 }
 
-/// Remove a secret from the macOS keychain. Falls back to a friendly
-/// operational error when the `keychain` feature is not enabled.
+/// Remove a secret from the platform OS credential store. Falls back to a
+/// friendly operational error when the `keychain` feature is not enabled.
 fn remove_keychain(key: &str) -> UmrResult<()> {
-    #[cfg(all(feature = "keychain", target_os = "macos"))]
+    #[cfg(feature = "keychain")]
     {
-        KeychainSecretStore.remove(SecretStore::Keychain, key)
+        umr_secrets::platform_secret_backend().remove(SecretStore::Keychain, key)
     }
-    #[cfg(not(all(feature = "keychain", target_os = "macos")))]
+    #[cfg(not(feature = "keychain"))]
     {
         let _ = key;
         Err(umr_core::error::Error::operational(
@@ -5829,7 +5869,7 @@ mod serve_tests {
                 .unwrap()
                 .as_nanos()
         ));
-        assert!(cmd_serve(&path, "0.0.0.0", 8765, false).is_err());
+        assert!(cmd_serve(&path, "0.0.0.0", 8765, false, false, false).is_err());
     }
 
     #[cfg(unix)]

@@ -24,6 +24,7 @@ pub mod capability;
 pub mod compat;
 pub mod cost;
 pub mod event;
+pub mod fx;
 pub mod health;
 pub mod ingest;
 pub mod money;

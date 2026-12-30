@@ -84,6 +84,14 @@ pub enum UsageCommand {
         /// Filter to one ISO-4217 currency (currencies are never mixed).
         #[arg(long)]
         currency: Option<String>,
+        /// Opt-in FX conversion: also report totals converted into this ISO-4217
+        /// currency using the FX rate table (never applied to stored totals).
+        #[arg(long)]
+        convert: Option<String>,
+        /// Path to the FX rate table JSON (defaults to ~/.config/umr/fx-rates.json
+        /// or $UMR_FX_RATES).
+        #[arg(long = "fx-rates")]
+        fx_rates: Option<PathBuf>,
     },
     /// Show the latest allowance snapshot per provider/window and fixed charges.
     Allowances {},
@@ -141,6 +149,14 @@ pub enum UsageCommand {
         /// Filter to one ISO-4217 currency (currencies are never mixed).
         #[arg(long)]
         currency: Option<String>,
+        /// Opt-in FX conversion: also report totals converted into this ISO-4217
+        /// currency using the FX rate table (never applied to stored totals).
+        #[arg(long)]
+        convert: Option<String>,
+        /// Path to the FX rate table JSON (defaults to ~/.config/umr/fx-rates.json
+        /// or $UMR_FX_RATES).
+        #[arg(long = "fx-rates")]
+        fx_rates: Option<PathBuf>,
     },
     /// Prune usage events and allowance snapshots older than configured retention.
     Prune {
@@ -153,6 +169,22 @@ pub enum UsageCommand {
         /// OpenRouter subcommand (status, connect, rotate, revoke, sync-activity, ...).
         #[command(subcommand)]
         cmd: OpenRouterCommand,
+    },
+    /// OpenCode Go provider allowance polling.
+    OpencodeGo {
+        #[command(subcommand)]
+        cmd: OpencodeGoCommand,
+    },
+}
+
+/// OpenCode Go provider subcommands (`umr usage opencode-go …`).
+#[derive(Debug, Clone, Subcommand)]
+pub enum OpencodeGoCommand {
+    /// Poll the OpenCode Go usage endpoint once and store snapshots + health.
+    Poll {
+        /// Approve the snapshot/health write non-interactively.
+        #[arg(long = "yes", alias = "approve", alias = "confirm")]
+        yes: bool,
     },
 }
 
@@ -316,14 +348,20 @@ pub fn run_usage(
             from,
             to,
             currency,
+            convert,
+            fx_rates,
         } => cmd_report(
             &store,
-            &dimension,
-            &period,
-            from.as_deref(),
-            to.as_deref(),
-            currency.as_deref(),
-            json,
+            ReportCli {
+                dimension: &dimension,
+                period: &period,
+                from: from.as_deref(),
+                to: to.as_deref(),
+                currency: currency.as_deref(),
+                convert: convert.as_deref(),
+                fx_rates: fx_rates.as_deref(),
+                json,
+            },
         ),
         UsageCommand::Allowances {} => cmd_allowances(&store, json),
         UsageCommand::Compare {
@@ -363,15 +401,24 @@ pub fn run_usage(
             yes,
             json,
         ),
-        UsageCommand::Summary { from, to, currency } => cmd_summary(
+        UsageCommand::Summary {
+            from,
+            to,
+            currency,
+            convert,
+            fx_rates,
+        } => cmd_summary(
             &store,
             from.as_deref(),
             to.as_deref(),
             currency.as_deref(),
+            convert.as_deref(),
+            fx_rates.as_deref(),
             json,
         ),
         UsageCommand::Prune { yes } => cmd_prune(&store, registry_path, yes, json),
         UsageCommand::Openrouter { cmd } => cmd_openrouter(&store, registry_path, cmd, json),
+        UsageCommand::OpencodeGo { cmd } => cmd_opencode_go(&store, registry_path, cmd, json),
     }
 }
 
@@ -632,26 +679,51 @@ fn latest_snapshots(store: &dyn UsageStore) -> UmrResult<Vec<AllowanceSnapshot>>
 // Commands
 // ---------------------------------------------------------------------------
 
-fn cmd_report(
-    store: &dyn UsageStore,
-    dimension: &str,
-    period: &str,
-    from: Option<&str>,
-    to: Option<&str>,
-    currency: Option<&str>,
+struct ReportCli<'a> {
+    dimension: &'a str,
+    period: &'a str,
+    from: Option<&'a str>,
+    to: Option<&'a str>,
+    currency: Option<&'a str>,
+    convert: Option<&'a str>,
+    fx_rates: Option<&'a Path>,
     json: bool,
-) -> UmrResult<i32> {
+}
+
+fn cmd_report(store: &dyn UsageStore, opts: ReportCli<'_>) -> UmrResult<i32> {
+    let ReportCli {
+        dimension,
+        period,
+        from,
+        to,
+        currency,
+        convert,
+        fx_rates,
+        json,
+    } = opts;
     let dim = parse_dimension(dimension)?;
     let per = parse_period(period)?;
     let range = build_range(from, to)?;
     let cur = parse_currency_filter(currency)?;
     let report = build_report(store, dim, per, &range, cur.as_deref())?;
+    let fx = fx_conversion_block(convert, fx_rates, &report.totals.currency_totals)?;
     if json {
-        let data = serde_json::to_value(&report)
+        let mut data = serde_json::to_value(&report)
             .map_err(|e| Error::operational(format!("failed to serialize report: {e}")))?;
+        if let Some(conversion) = &fx {
+            let value = serde_json::to_value(conversion).map_err(|e| {
+                Error::operational(format!("failed to serialize FX conversion: {e}"))
+            })?;
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("fx".into(), value);
+            }
+        }
         emit_json("usage report", data)?;
     } else {
         println!("{}", render_report_human(&report, &range, cur.as_deref()));
+        if let Some(conversion) = &fx {
+            println!("{}", render_fx_human(conversion));
+        }
     }
     Ok(0)
 }
@@ -661,19 +733,88 @@ fn cmd_summary(
     from: Option<&str>,
     to: Option<&str>,
     currency: Option<&str>,
+    convert: Option<&str>,
+    fx_rates: Option<&Path>,
     json: bool,
 ) -> UmrResult<i32> {
     let range = build_range(from, to)?;
     let cur = parse_currency_filter(currency)?;
     let summary = build_summary(store, &range, cur.as_deref())?;
+    let fx = fx_conversion_block(convert, fx_rates, &summary.currency_totals)?;
     if json {
-        let data = serde_json::to_value(&summary)
+        let mut data = serde_json::to_value(&summary)
             .map_err(|e| Error::operational(format!("failed to serialize summary: {e}")))?;
+        if let Some(conversion) = &fx {
+            let value = serde_json::to_value(conversion).map_err(|e| {
+                Error::operational(format!("failed to serialize FX conversion: {e}"))
+            })?;
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("fx".into(), value);
+            }
+        }
         emit_json("usage summary", data)?;
     } else {
         println!("{}", render_summary_human(&summary, &range, cur.as_deref()));
+        if let Some(conversion) = &fx {
+            println!("{}", render_fx_human(conversion));
+        }
     }
     Ok(0)
+}
+
+/// Opt-in FX conversion for CLI totals: loads the rate table (explicit path or
+/// default) and converts `totals` into `convert` when requested.
+fn fx_conversion_block(
+    convert: Option<&str>,
+    fx_rates: Option<&Path>,
+    totals: &CurrencyTotals,
+) -> UmrResult<Option<umr_usage::fx::CurrencyConversion>> {
+    let Some(target) = convert else {
+        return Ok(None);
+    };
+    let table = match fx_rates {
+        Some(path) => umr_usage::fx::FxTable::load_from(path),
+        None => umr_usage::fx::FxTable::load_default(),
+    }
+    .map_err(|e| {
+        Error::operational(format!(
+            "FX conversion requested but the rate table is unavailable: {e}"
+        ))
+    })?;
+    let conversion = table
+        .convert_totals(totals, target)
+        .map_err(|e| Error::operational(format!("FX conversion into '{target}' failed: {e}")))?;
+    Ok(Some(conversion))
+}
+
+fn render_fx_human(conversion: &umr_usage::fx::CurrencyConversion) -> String {
+    let mut out = format!(
+        "FX (opt-in, table base {}, as_of {}{}): {} {}{}",
+        conversion.base,
+        conversion.as_of.as_deref().unwrap_or("unknown"),
+        conversion
+            .source
+            .as_deref()
+            .map(|s| format!(", source {s}"))
+            .unwrap_or_default(),
+        format_amount_nanos(conversion.total.nanos),
+        conversion.target,
+        if conversion.unconverted.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (unconverted: {})",
+                conversion
+                    .unconverted
+                    .iter()
+                    .map(|a| format!("{} {}", format_amount_nanos(a.nanos), a.currency))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+    );
+    out.push('\n');
+    out
 }
 
 fn cmd_allowances(store: &dyn UsageStore, json: bool) -> UmrResult<i32> {
@@ -1410,6 +1551,91 @@ impl OpenRouterCliContext {
             backend: Arc::new(InMemorySecretStore::new()),
         }
     }
+}
+
+fn billing_secret_backend() -> Arc<dyn SecretStoreBackend> {
+    #[cfg(feature = "keychain")]
+    {
+        umr_secrets::platform_secret_backend()
+    }
+    #[cfg(not(feature = "keychain"))]
+    {
+        Arc::new(InMemorySecretStore::new())
+    }
+}
+
+fn cmd_opencode_go(
+    store: &dyn UsageStore,
+    registry_path: &Path,
+    cmd: OpencodeGoCommand,
+    json: bool,
+) -> UmrResult<i32> {
+    match cmd {
+        OpencodeGoCommand::Poll { yes } => cmd_opencode_go_poll(store, registry_path, yes, json),
+    }
+}
+
+fn cmd_opencode_go_poll(
+    store: &dyn UsageStore,
+    registry_path: &Path,
+    yes: bool,
+    json: bool,
+) -> UmrResult<i32> {
+    let reg = load_or_new(registry_path)?;
+    let stdin = std::io::stdin();
+    let mut lock = stdin.lock();
+    let action =
+        "Poll the OpenCode Go usage endpoint now and store any new allowance snapshots + adapter health?";
+    if !prompt_confirm(action, yes, &mut lock) {
+        if !json {
+            println!("Aborted; nothing stored.");
+        }
+        return Ok(1);
+    }
+    if !reg.settings.record_usage_history {
+        return Err(Error::operational(
+            "record_usage_history is disabled; enable it in registry settings",
+        ));
+    }
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let adapter = umr_usage::billing::opencode_go::default_adapter(&home, billing_secret_backend());
+    let http = ReqwestBillingHttp::new();
+    let observed_at = now_rfc3339_utc();
+    let result = adapter.poll_once(&http, &observed_at);
+    let inserted = store
+        .insert_allowance_snapshots(result.snapshots.clone())
+        .map_err(map_store_err)?;
+    store
+        .upsert_adapter_health(result.health.clone())
+        .map_err(map_store_err)?;
+    let error_text = result.error.clone().map(|e| e.to_string());
+    if json {
+        emit_json(
+            "usage opencode-go poll",
+            json!({
+                "observed_at": observed_at,
+                "snapshots": result.snapshots.len(),
+                "inserted": inserted,
+                "health": result.health,
+                "error": error_text,
+            }),
+        )?;
+    } else {
+        println!(
+            "Polled OpenCode Go at {}: {} snapshot(s), {} new.",
+            observed_at,
+            result.snapshots.len(),
+            inserted
+        );
+        if let Some(err) = &error_text {
+            println!("Adapter error: {err}");
+        }
+    }
+    Ok(0)
 }
 
 fn cmd_openrouter(
@@ -3413,12 +3639,16 @@ mod tests {
                         from,
                         to,
                         currency,
+                        convert,
+                        fx_rates,
                     } => {
                         assert_eq!(dimension, "provider");
                         assert_eq!(period, "weekly");
                         assert_eq!(from.as_deref(), Some("2026-12-01"));
                         assert_eq!(to.as_deref(), Some("2026-12-31"));
                         assert_eq!(currency.as_deref(), Some("usd"));
+                        assert!(convert.is_none());
+                        assert!(fx_rates.is_none());
                     }
                     other => panic!("unexpected cmd: {other:?}"),
                 }
@@ -4010,7 +4240,8 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("pi") && msg.contains("claude-code") && msg.contains("antigravity"));
 
-        // All adapters on an absent home -> 8 NoData entries, zero events.
+        // All adapters on an absent home -> NoData entries (devin: unsupported
+        // because it is cloud-only), zero events.
         let outcome = run_usage_ingest(
             &store,
             &reg,
@@ -4019,9 +4250,21 @@ mod tests {
             &mut empty,
         )
         .expect("all empty");
-        assert_eq!(outcome.report.adapters.len(), 8);
+        assert_eq!(
+            outcome.report.adapters.len(),
+            umr_adapters::usage::adapter_ids().len()
+        );
         for adapter in &outcome.report.adapters {
-            assert_eq!(adapter.detection["status"], "no_data");
+            let expected = if adapter.adapter_id == "devin" {
+                "unsupported"
+            } else {
+                "no_data"
+            };
+            assert_eq!(
+                adapter.detection["status"], expected,
+                "{}",
+                adapter.adapter_id
+            );
             assert_eq!(adapter.events_parsed, 0);
         }
         assert_eq!(outcome.report.totals.parsed, 0);

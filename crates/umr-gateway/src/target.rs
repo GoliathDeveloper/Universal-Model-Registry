@@ -65,6 +65,25 @@ pub fn route_url(candidate: &Candidate) -> String {
     }
 }
 
+/// Route a candidate to its streaming endpoint.
+///
+/// Gemini has a distinct streaming method (`:streamGenerateContent?alt=sse`);
+/// all other protocols stream from their normal routed URL (`route_url`).
+pub fn route_url_stream(candidate: &Candidate) -> String {
+    let protocol = effective_protocol(candidate);
+    if protocol == &ProtocolId::gemini() {
+        let base = effective_endpoint(candidate);
+        let base = base.trim_end_matches('/');
+        let base = base.strip_suffix("/v1beta").unwrap_or(base);
+        format!(
+            "{base}/v1beta/models/{}:streamGenerateContent?alt=sse",
+            candidate.deployment.model_id
+        )
+    } else {
+        route_url(candidate)
+    }
+}
+
 /// A derived auth header. Its `Debug` impl redacts the value so credentials
 /// never leak through logs or diagnostics (spec §13).
 #[derive(Clone, PartialEq, Eq)]

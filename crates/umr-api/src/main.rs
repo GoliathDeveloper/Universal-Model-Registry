@@ -108,6 +108,7 @@ fn main() {
     let api = Arc::new(
         Api::new(registry)
             .with_secrets_backend(umr_api::platform_secret_backend())
+            .with_external_gateway_probe(umr_api::DEFAULT_GATEWAY_PORT)
             .with_require_auth(remote),
     );
     println!(

@@ -70,6 +70,7 @@ pub mod claude;
 pub mod codex;
 pub mod copilot_cli;
 pub mod gemini;
+pub mod manifest;
 pub mod opencode;
 pub mod pi;
 
@@ -557,7 +558,7 @@ fn ecosystem_record(
 /// [`ecosystem_capabilities`] and is all-`Unknown` until verified.
 pub fn ecosystem_compatibility_records() -> Vec<CompatibilityRecord> {
     let all_desktop = &["macOS", "Linux", "Windows"][..];
-    vec![
+    let mut records = vec![
         // ---- Tier 2 (7) --------------------------------------------------
         ecosystem_record(
             "cursor",
@@ -788,7 +789,9 @@ pub fn ecosystem_compatibility_records() -> Vec<CompatibilityRecord> {
             IntegrationStatus::Researching,
             &["https://docs.trae.ai/ide/telemetry", "https://docs.trae.ai/"],
         ),
-    ]
+    ];
+    records.retain(|record| manifest::manifest_for(&record.agent_id).is_none());
+    records
 }
 
 /// Honest capability declaration for a planned ecosystem agent (case-insensitive
@@ -797,6 +800,9 @@ pub fn ecosystem_compatibility_records() -> Vec<CompatibilityRecord> {
 /// for implemented adapters and unknown ids.
 pub fn ecosystem_capabilities(agent_id: &str) -> Option<AdapterCapabilities> {
     let wanted = agent_id.trim().to_ascii_lowercase();
+    if manifest::manifest_for(&wanted).is_some() {
+        return Some(manifest::manifest_capabilities());
+    }
     ecosystem_compatibility_records()
         .iter()
         .any(|record| record.agent_id == wanted)
@@ -827,7 +833,7 @@ pub fn all_compatibility_records() -> Vec<CompatibilityRecord> {
 /// module's `*UsageAdapter` struct. Adding an adapter = one module file + one
 /// entry here.
 pub fn all_importers() -> Vec<Box<dyn AgentUsageAdapter>> {
-    vec![
+    let mut adapters: Vec<Box<dyn AgentUsageAdapter>> = vec![
         Box::new(pi::PiUsageAdapter),
         Box::new(opencode::OpencodeUsageAdapter),
         Box::new(claude::ClaudeUsageAdapter),
@@ -836,7 +842,9 @@ pub fn all_importers() -> Vec<Box<dyn AgentUsageAdapter>> {
         Box::new(aider::AiderUsageAdapter),
         Box::new(copilot_cli::CopilotCliUsageAdapter),
         Box::new(antigravity::AntigravityUsageAdapter),
-    ]
+    ];
+    adapters.extend(manifest::all_manifest_adapters());
+    adapters
 }
 
 /// Look up one agent usage adapter by id (case-insensitive, trimmed).
@@ -849,7 +857,7 @@ pub fn importer_for(id: &str) -> Option<Box<dyn AgentUsageAdapter>> {
 
 /// Stable list of registered adapter ids in canonical order.
 pub fn adapter_ids() -> Vec<&'static str> {
-    vec![
+    let mut ids = vec![
         pi::ADAPTER_ID,
         opencode::ADAPTER_ID,
         claude::ADAPTER_ID,
@@ -858,7 +866,9 @@ pub fn adapter_ids() -> Vec<&'static str> {
         aider::ADAPTER_ID,
         copilot_cli::ADAPTER_ID,
         antigravity::ADAPTER_ID,
-    ]
+    ];
+    ids.extend(manifest::manifest_ids());
+    ids
 }
 
 /// Helper used by stub modules: a declared capability blob with all 13
@@ -1192,7 +1202,7 @@ mod tests {
     #[test]
     fn registry_exposes_all_adapters_and_lookup_is_case_tolerant() {
         let ids = adapter_ids();
-        assert_eq!(ids.len(), 8);
+        assert_eq!(ids.len(), 24);
         assert_eq!(all_importers().len(), ids.len());
         for id in &ids {
             let adapter = importer_for(id).unwrap_or_else(|| panic!("missing adapter {id}"));
@@ -1206,8 +1216,13 @@ mod tests {
 
     #[test]
     fn ecosystem_compatibility_records_cover_tier2_and_tier3_honestly() {
-        let records = ecosystem_compatibility_records();
-        assert_eq!(records.len(), 16);
+        // All 16 Tier 2 / Tier 3 agents now have manifest-backed adapters, so
+        // the legacy research placeholder list is empty...
+        assert!(ecosystem_compatibility_records().is_empty());
+
+        // ...and each agent's implemented adapter row carries honest status.
+        let records = all_compatibility_records();
+        assert_eq!(records.len(), 24);
         let expected = [
             "cursor",
             "cline",
@@ -1226,116 +1241,65 @@ mod tests {
             "amazon-kiro",
             "trae",
         ];
-        let ids: Vec<&str> = records.iter().map(|r| r.agent_id.as_str()).collect();
-        assert_eq!(ids, expected);
-        assert_eq!(ecosystem_compatibility_records(), records);
-
         let implemented = adapter_ids();
-        let mut unique = ids.clone();
-        unique.sort_unstable();
-        unique.dedup();
-        assert_eq!(unique.len(), records.len(), "duplicate ecosystem ids");
-
-        for record in &records {
-            assert!(record.validate().is_ok(), "{}", record.agent_id);
-            assert!(
-                !implemented.contains(&record.agent_id.as_str()),
-                "{} shadows an implemented adapter",
-                record.agent_id
-            );
-            assert!(
-                matches!(
-                    record.integration_status,
-                    IntegrationStatus::Planned
-                        | IntegrationStatus::Researching
-                        | IntegrationStatus::Deprecated
-                ),
-                "{} has unearned status {:?}",
-                record.agent_id,
-                record.integration_status
-            );
-            assert_ne!(record.integration_status, IntegrationStatus::Supported);
-            assert_ne!(record.integration_status, IntegrationStatus::Experimental);
-            assert_eq!(record.last_verified, None, "{}", record.agent_id);
-            assert_eq!(record.supported_versions, vec!["unverified".to_string()]);
-            assert_eq!(record.telemetry_fields.len(), 13);
+        for id in expected {
+            let record = records
+                .iter()
+                .find(|r| r.agent_id == id)
+                .unwrap_or_else(|| panic!("missing adapter row {id}"));
+            assert!(record.validate().is_ok(), "{id}");
+            assert!(implemented.contains(&id), "{id} not registered");
+            assert!(record.last_verified.is_some(), "{id}");
+            assert!(!record.supported_versions.is_empty(), "{id}");
+            assert_eq!(record.telemetry_fields.len(), 13, "{id}");
             assert!(record.vendor.as_deref().is_some_and(|v| !v.is_empty()));
             assert!(!record.integration_methods.is_empty());
             assert!(!record.operating_systems.is_empty());
-            assert!(!record.docs_links.is_empty());
             assert!(
                 record
                     .docs_links
                     .iter()
                     .all(|link| link.starts_with("https://")),
-                "{} has non-https docs link",
-                record.agent_id
+                "{id} has non-https docs link"
             );
-            assert_eq!(
-                record.subagent_support,
-                if record.agent_id == "roo-code" {
-                    Some(CapabilityState::NotSupported)
-                } else {
-                    Some(CapabilityState::Unknown)
-                },
-                "{}",
-                record.agent_id
-            );
+            match id {
+                "devin" => assert_eq!(record.integration_status, IntegrationStatus::Researching),
+                "roo-code" => {
+                    assert_eq!(record.integration_status, IntegrationStatus::Deprecated);
+                    assert_eq!(record.subagent_support, Some(CapabilityState::NotSupported));
+                }
+                _ => assert_eq!(
+                    record.integration_status,
+                    IntegrationStatus::Experimental,
+                    "{id}"
+                ),
+            }
+            assert_ne!(record.integration_status, IntegrationStatus::Supported);
         }
-
-        for tier2 in [
-            "cursor",
-            "cline",
-            "windsurf",
-            "jetbrains-ai",
-            "goose",
-            "amp",
-            "devin",
-        ] {
-            let record = records
-                .iter()
-                .find(|r| r.agent_id == tier2)
-                .unwrap_or_else(|| panic!("missing Tier 2 row {tier2}"));
-            assert_eq!(record.integration_status, IntegrationStatus::Researching);
-        }
-        let roo = records.iter().find(|r| r.agent_id == "roo-code").unwrap();
-        assert_eq!(roo.integration_status, IntegrationStatus::Deprecated);
     }
 
     #[test]
     fn ecosystem_capabilities_are_honest_unknown() {
-        for record in ecosystem_compatibility_records() {
-            let caps = ecosystem_capabilities(&record.agent_id)
-                .unwrap_or_else(|| panic!("missing capabilities for {}", record.agent_id));
-            assert!(caps.validate().is_ok(), "{}", record.agent_id);
+        // Manifest-backed ecosystem agents expose experimental log-tailer
+        // capabilities (never claiming Supported for unverified formats).
+        for id in manifest::manifest_ids() {
+            let caps = ecosystem_capabilities(id)
+                .unwrap_or_else(|| panic!("missing capabilities for {id}"));
+            assert!(caps.validate().is_ok(), "{id}");
             assert_eq!(caps.required.len(), 13);
+            assert!(caps.historical_import, "{id}");
+            assert!(!caps.live_events, "{id}");
+            assert_eq!(caps.tokens_input, CapabilityState::Experimental);
+            assert_eq!(caps.tokens_output, CapabilityState::Experimental);
+            assert_eq!(caps.cost_actual, CapabilityState::NotSupported);
             for cap in RequiredCapability::ALL {
-                assert_eq!(
+                assert_ne!(
                     caps.state(cap),
-                    CapabilityState::Unknown,
-                    "{} claimed {:?} for {}",
-                    record.agent_id,
-                    caps.state(cap),
+                    CapabilityState::Supported,
+                    "{id} claimed Supported for {}",
                     cap.as_str()
                 );
             }
-            for state in [
-                caps.tokens_input,
-                caps.tokens_output,
-                caps.tokens_reasoning,
-                caps.cache_read,
-                caps.cache_write,
-                caps.cost_actual,
-                caps.cost_estimated,
-                caps.currency,
-                caps.allowance_consumption,
-                caps.ttft,
-                caps.task_id,
-            ] {
-                assert_eq!(state, CapabilityState::Unknown, "{}", record.agent_id);
-            }
-            assert!(!caps.historical_import, "{}", record.agent_id);
-            assert!(!caps.live_events, "{}", record.agent_id);
         }
         assert!(ecosystem_capabilities("  CURSOR ").is_some());
         assert!(ecosystem_capabilities("pi").is_none());

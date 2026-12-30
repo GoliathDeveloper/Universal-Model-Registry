@@ -13,8 +13,8 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [features]
-# Opt-in macOS Keychain backend (`KeychainSecretStore`). Default-off so the
-# default build/tests never touch the keychain. No new dependencies: it shells
-# out to the system `security` CLI. Kept gated by `target_os = "macos"` inside
-# the module.
+# Opt-in platform credential-store backends. Default-off so the default
+# build/tests never touch a real keychain. No new dependencies: they shell out
+# to the OS tools (macOS `security`, Windows PowerShell `PasswordVault`,
+# Linux `secret-tool`), each gated by its `target_os` inside the module.
 keychain = []

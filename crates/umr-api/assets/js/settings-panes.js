@@ -222,9 +222,12 @@ function renderGatewayPane() {
     html += '<div class="notice notice-err">Could not load settings: ' + errHtml(settingsState.settingsError) + "</div>";
   }
 
+  const gatewayExternal = !!(g && g.managed === "external");
   html += settingsSection("Gateway status",
     settingsRow("Running status", "Loopback OpenAI-compatible inference gateway",
-      running ? badge("Running", "ok") : badge("Stopped", "muted")) +
+      running
+        ? badge(gatewayExternal ? "Running (background service)" : "Running", "ok")
+        : badge("Stopped", "muted")) +
     settingsRow("URL", "Loopback endpoint while the gateway is running",
       '<span class="settings-row-value">' + (running && url ? "<code>" + esc(url) + "</code>" : '<span class="settings-value-empty">Not running</span>') + "</span>") +
     settingsRow("Default port", "Gateway listens on loopback only",

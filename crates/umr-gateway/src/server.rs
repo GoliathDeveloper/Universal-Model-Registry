@@ -32,7 +32,7 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -48,7 +48,8 @@ use crate::circuit::CircuitBreaker;
 use crate::codec::{codec_for, Feature};
 use crate::fallback::rotate_ranking;
 use crate::resolver::{resolve_candidates, Candidate};
-use crate::target::{auth_headers, route_url, AuthHeader};
+use crate::stream_translate::{StreamProtocol, TranslatedStreamReader};
+use crate::target::{auth_headers, route_url, route_url_stream, AuthHeader};
 use crate::transport::{ChatTransport, TransportStream};
 use crate::usage::{UsageStats, UsageTrackingReader};
 use crate::usage_sink::{
@@ -467,6 +468,142 @@ pub fn write_http_response(writer: &mut impl Write, response: &HttpResponse) -> 
 /// Inference-gateway request handler: holds the ephemeral per-provider circuit
 /// breaker, per-model round-robin counters, in-memory usage stats and an
 /// optional completed-request [`UsageSink`]. Never persists anything itself.
+/// Opt-in decoded-response cache for non-streaming chat completions.
+#[derive(Clone, Debug)]
+pub struct CacheConfig {
+    /// Time-to-live for cached responses.
+    pub ttl: Duration,
+    /// Maximum number of cached entries (oldest evicted first).
+    pub max_entries: usize,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            ttl: Duration::from_secs(300),
+            max_entries: 256,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CacheEntry {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    stored_at: Instant,
+}
+
+/// Opt-in gateway features: remote-access auth, response cache, request
+/// batching (singleflight coalescing of identical in-flight requests).
+#[derive(Clone, Debug, Default)]
+pub struct GatewayOptions {
+    pub remote_auth: Option<GatewayRemoteAuth>,
+    pub cache: Option<CacheConfig>,
+    pub batch: bool,
+}
+
+#[derive(Clone)]
+struct StoredResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+struct BatchSlot {
+    result: Mutex<Option<StoredResponse>>,
+    ready: Condvar,
+}
+
+/// Coalesces identical concurrent non-streaming `/v1/chat/completions`
+/// requests into one upstream call (opt-in `--batch`). The first caller
+/// (leader) performs the request; waiters receive a copy of its response with
+/// `x-umr-batch: coalesced`.
+#[derive(Default)]
+pub struct BatchCoalescer {
+    inflight: Mutex<HashMap<String, Arc<BatchSlot>>>,
+}
+
+enum BatchBegin {
+    Lead { key: String, slot: Arc<BatchSlot> },
+    Wait(Arc<BatchSlot>),
+}
+
+impl BatchCoalescer {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn key_for(req: &HttpRequest) -> Option<String> {
+        if !req.method.eq_ignore_ascii_case("POST") {
+            return None;
+        }
+        let path = req.path.split('?').next().unwrap_or(req.path.as_str());
+        if path != "/v1/chat/completions" {
+            return None;
+        }
+        let parsed: Value = serde_json::from_slice(&req.body).ok()?;
+        if parsed.get("stream").and_then(Value::as_bool) == Some(true) {
+            return None;
+        }
+        Some(format!("chat:{}", remote_keys::sha256_hex(&req.body)))
+    }
+
+    fn begin(&self, key: String) -> BatchBegin {
+        let mut map = match self.inflight.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(slot) = map.get(&key) {
+            return BatchBegin::Wait(Arc::clone(slot));
+        }
+        let slot = Arc::new(BatchSlot {
+            result: Mutex::new(None),
+            ready: Condvar::new(),
+        });
+        map.insert(key.clone(), Arc::clone(&slot));
+        BatchBegin::Lead { key, slot }
+    }
+
+    fn wait(slot: &BatchSlot) -> StoredResponse {
+        let mut guard = match slot.result.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        while guard.is_none() {
+            guard = match slot.ready.wait(guard) {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+        }
+        guard.clone().unwrap_or(StoredResponse {
+            status: 503,
+            headers: Vec::new(),
+            body: b"{\"error\":{\"message\":\"batch leader failed\",\"type\":\"server_error\"}}"
+                .to_vec(),
+        })
+    }
+
+    fn finish(&self, key: &str, slot: &BatchSlot, resp: &GatewayResponse) {
+        let stored = StoredResponse {
+            status: resp.status,
+            headers: resp.headers.clone(),
+            body: resp.body.clone(),
+        };
+        {
+            let mut guard = match slot.result.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            *guard = Some(stored);
+        }
+        slot.ready.notify_all();
+        if let Ok(mut map) = self.inflight.lock() {
+            map.remove(key);
+        }
+    }
+}
+
 /// Remote-access auth configuration for the gateway.
 #[derive(Clone, Debug)]
 pub struct GatewayRemoteAuth {
@@ -500,6 +637,10 @@ pub struct Gateway {
     sink: Arc<dyn UsageSink>,
     /// Optional remote-access auth (bearer tokens + deployment allow-lists).
     remote_auth: Option<GatewayRemoteAuth>,
+    /// Opt-in decoded-response cache config (None = disabled).
+    cache_config: Option<CacheConfig>,
+    /// Cached non-streaming chat responses, keyed by model + request hash.
+    cache_map: HashMap<String, CacheEntry>,
 }
 
 impl std::fmt::Debug for Gateway {
@@ -541,7 +682,15 @@ impl Gateway {
             usage: Arc::new(Mutex::new(UsageStats::default())),
             sink,
             remote_auth: None,
+            cache_config: None,
+            cache_map: HashMap::new(),
         }
+    }
+
+    /// Enable the opt-in decoded-response cache for non-streaming chat.
+    pub fn with_cache(mut self, config: CacheConfig) -> Self {
+        self.cache_config = Some(config);
+        self
     }
 
     /// Configure remote-access auth (bearer tokens required when `required`).
@@ -779,6 +928,36 @@ impl Gateway {
         // every candidate (and streaming) sees the same effective request.
         apply_default_generation(&mut chat_req, &registry.settings.default_generation);
 
+        // Opt-in response cache (non-streaming chat only).
+        let cache_key: Option<String> = if chat_req.stream || self.cache_config.is_none() {
+            None
+        } else {
+            let serialized = serde_json::to_string(&chat_req).unwrap_or_default();
+            Some(format!(
+                "chat:{}:{}",
+                chat_req.model,
+                remote_keys::sha256_hex(serialized.as_bytes())
+            ))
+        };
+        if let (Some(key), Some(cfg)) = (cache_key.as_deref(), self.cache_config.as_ref()) {
+            let ttl = cfg.ttl;
+            let hit = self
+                .cache_map
+                .get(key)
+                .filter(|entry| entry.stored_at.elapsed() < ttl)
+                .cloned();
+            if let Some(entry) = hit {
+                let resp = HttpResponse {
+                    status: entry.status,
+                    headers: entry.headers,
+                    body: entry.body,
+                }
+                .with_header("x-umr-cache", "hit");
+                return GatewayResponse::from_http(resp);
+            }
+            self.cache_map.remove(key);
+        }
+
         let caller = parse_caller_headers(&req.headers);
         let streaming = chat_req.stream;
         let template_for = |model_id: Option<&str>,
@@ -860,7 +1039,10 @@ impl Gateway {
                 continue;
             }
 
-            if streaming && !is_openai_stream_protocol(cand.protocol()) {
+            if streaming
+                && !is_openai_stream_protocol(cand.protocol())
+                && StreamProtocol::from_protocol_id(cand.protocol()).is_none()
+            {
                 let protocol = cand.protocol().to_string();
                 last_error = format!(
                     "streaming is not supported for protocol `{protocol}` (provider `{provider_key}`)"
@@ -891,7 +1073,7 @@ impl Gateway {
             let encoded = match codec.encode_request(&upstream_req) {
                 Ok(e) => e,
                 Err(e) => {
-                    self.breaker.record_failure(provider_key, now);
+                    // Local encode failure: not a provider availability signal.
                     last_error = format!("provider `{provider_key}` encode error: {e}");
                     continue;
                 }
@@ -902,7 +1084,9 @@ impl Gateway {
                     match resolve_secret(secrets, secret_ref) {
                         Ok(secret) => Some(secret),
                         Err(e) => {
-                            self.breaker.record_failure(provider_key, now);
+                            // Missing/unreadable local credential is a config
+                            // issue, not a provider fault: do not trip the
+                            // circuit breaker for it.
                             last_error =
                                 format!("provider `{provider_key}` secret resolution failed: {e}");
                             continue;
@@ -920,7 +1104,11 @@ impl Gateway {
                     value: opencode_session_id(),
                 });
             }
-            let url = route_url(cand);
+            let url = if streaming {
+                route_url_stream(cand)
+            } else {
+                route_url(cand)
+            };
 
             if streaming {
                 let TransportStream {
@@ -938,6 +1126,21 @@ impl Gateway {
 
                 if (200..300).contains(&status) {
                     self.breaker.record_success(provider_key);
+                    // Non-OpenAI upstream streams are translated into OpenAI
+                    // `chat.completion.chunk` SSE events; the usage-tracking
+                    // reader sits outside the translator and sees the emitted
+                    // OpenAI-shaped usage chunk.
+                    let body: Box<dyn Read + Send> = if is_openai_stream_protocol(cand.protocol()) {
+                        body
+                    } else {
+                        let stream_protocol = StreamProtocol::from_protocol_id(cand.protocol())
+                            .unwrap_or(StreamProtocol::Anthropic);
+                        Box::new(TranslatedStreamReader::new(
+                            body,
+                            stream_protocol,
+                            chat_req.model.clone(),
+                        ))
+                    };
                     let tracked = UsageTrackingReader::new(
                         body,
                         Arc::clone(&self.usage),
@@ -977,8 +1180,9 @@ impl Gateway {
                     ));
                     return GatewayResponse::stream(200, headers, body);
                 } else if (400..500).contains(&status) && status != 429 {
-                    // Client error before streaming starts: do not retry.
-                    self.breaker.record_failure(provider_key, now);
+                    // Client error before streaming starts: do not retry and do
+                    // not trip the provider circuit breaker (a malformed client
+                    // request is not a provider fault).
                     let body_text = read_body_limited(&mut *body, 64 * 1024);
                     let body_value = serde_json::from_str::<Value>(&body_text).ok();
                     let identity =
@@ -1089,6 +1293,34 @@ impl Gateway {
                                 .join(",");
                             response = response.with_header("x-umr-unsupported", list);
                         }
+                        if let (Some(key), Some(cfg)) =
+                            (cache_key.clone(), self.cache_config.clone())
+                        {
+                            if self.cache_map.len() >= cfg.max_entries {
+                                if let Some(oldest) = self
+                                    .cache_map
+                                    .iter()
+                                    .min_by_key(|(_, e)| e.stored_at)
+                                    .map(|(k, _)| k.clone())
+                                {
+                                    self.cache_map.remove(&oldest);
+                                }
+                            }
+                            let mut stored = response.clone();
+                            stored
+                                .headers
+                                .retain(|(k, _)| !k.eq_ignore_ascii_case("x-umr-cache"));
+                            self.cache_map.insert(
+                                key,
+                                CacheEntry {
+                                    status: stored.status,
+                                    headers: stored.headers,
+                                    body: stored.body,
+                                    stored_at: Instant::now(),
+                                },
+                            );
+                            response = response.with_header("x-umr-cache", "miss");
+                        }
                         return GatewayResponse::from_http(response);
                     }
                     Err(e) => {
@@ -1099,8 +1331,8 @@ impl Gateway {
                     }
                 }
             } else if (400..500).contains(&status) && status != 429 {
-                // Client error: do not retry further candidates.
-                self.breaker.record_failure(provider_key, now);
+                // Client error: do not retry further candidates and do not trip
+                // the provider circuit breaker (not a provider fault).
                 let body_value = serde_json::from_str::<Value>(&upstream.body).ok();
                 let identity =
                     ResponseIdentity::from_response(&upstream.headers, body_value.as_ref());
@@ -1417,12 +1649,44 @@ pub fn serve_with_sink_and_auth(
     sink: Arc<dyn UsageSink>,
     auth: Option<GatewayRemoteAuth>,
 ) -> io::Result<()> {
+    serve_with_options(
+        listener,
+        registry,
+        transport,
+        secrets,
+        sink,
+        GatewayOptions {
+            remote_auth: auth,
+            ..GatewayOptions::default()
+        },
+    )
+}
+
+/// Serve with opt-in gateway features (remote auth, response cache, batching).
+pub fn serve_with_options(
+    listener: TcpListener,
+    registry: Registry,
+    transport: Arc<dyn ChatTransport>,
+    secrets: Arc<dyn SecretStoreBackend>,
+    sink: Arc<dyn UsageSink>,
+    options: GatewayOptions,
+) -> io::Result<()> {
     // A never-set stop flag keeps `serve_with_sink` running until an accept error.
     let stop = Arc::new(AtomicBool::new(false));
     let mut gateway = Gateway::with_sink(sink);
-    gateway.set_remote_auth(auth);
+    gateway.set_remote_auth(options.remote_auth);
+    if let Some(cache) = options.cache {
+        gateway = gateway.with_cache(cache);
+    }
     let gateway = Arc::new(Mutex::new(gateway));
-    accept_loop(listener, &stop, registry, transport, secrets, gateway)
+    let batch = if options.batch {
+        Some(Arc::new(BatchCoalescer::new()))
+    } else {
+        None
+    };
+    accept_loop(
+        listener, &stop, registry, transport, secrets, gateway, batch,
+    )
 }
 
 /// Like [`serve`], but with optional remote-access auth.
@@ -1562,14 +1826,44 @@ pub fn spawn_with_sink_and_auth(
     sink: Arc<dyn UsageSink>,
     auth: Option<GatewayRemoteAuth>,
 ) -> io::Result<GatewayHandle> {
+    spawn_with_sink_and_options(
+        listener,
+        registry,
+        transport,
+        secrets,
+        sink,
+        GatewayOptions {
+            remote_auth: auth,
+            ..GatewayOptions::default()
+        },
+    )
+}
+
+/// Spawn with opt-in gateway features (remote auth, response cache, batching).
+pub fn spawn_with_sink_and_options(
+    listener: TcpListener,
+    registry: Registry,
+    transport: Arc<dyn ChatTransport>,
+    secrets: Arc<dyn SecretStoreBackend>,
+    sink: Arc<dyn UsageSink>,
+    options: GatewayOptions,
+) -> io::Result<GatewayHandle> {
     let addr = listener.local_addr()?;
     listener.set_nonblocking(true)?;
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);
     let mut gateway = Gateway::with_sink(sink);
-    gateway.set_remote_auth(auth);
+    gateway.set_remote_auth(options.remote_auth);
+    if let Some(cache) = options.cache {
+        gateway = gateway.with_cache(cache);
+    }
     let usage = Arc::clone(&gateway.usage);
     let gateway = Arc::new(Mutex::new(gateway));
+    let batch = if options.batch {
+        Some(Arc::new(BatchCoalescer::new()))
+    } else {
+        None
+    };
     let join = std::thread::Builder::new()
         .name("umr-gateway".to_string())
         .spawn(move || {
@@ -1580,6 +1874,7 @@ pub fn spawn_with_sink_and_auth(
                 transport,
                 secrets,
                 gateway,
+                batch,
             );
         })?;
     Ok(GatewayHandle {
@@ -1615,6 +1910,7 @@ fn accept_loop(
     transport: Arc<dyn ChatTransport>,
     secrets: Arc<dyn SecretStoreBackend>,
     gateway: Arc<Mutex<Gateway>>,
+    batch: Option<Arc<BatchCoalescer>>,
 ) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     let registry = Arc::new(registry);
@@ -1636,6 +1932,7 @@ fn accept_loop(
         let transport = Arc::clone(&transport);
         let secrets = Arc::clone(&secrets);
         let gateway = Arc::clone(&gateway);
+        let batch = batch.clone();
         let _ = std::thread::Builder::new()
             .name("umr-gateway-conn".to_string())
             .spawn(move || {
@@ -1645,6 +1942,7 @@ fn accept_loop(
                     transport.as_ref(),
                     secrets.as_ref(),
                     &gateway,
+                    batch.as_ref(),
                 );
             });
     }
@@ -1657,17 +1955,12 @@ fn handle_connection(
     transport: &dyn ChatTransport,
     secrets: &dyn SecretStoreBackend,
     gateway: &Mutex<Gateway>,
+    batch: Option<&Arc<BatchCoalescer>>,
 ) -> io::Result<()> {
     let _ = stream.set_read_timeout(Some(CONNECTION_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CONNECTION_TIMEOUT));
     let outcome = match parse_http_request(&mut stream) {
-        Ok(req) => {
-            let mut guard = match gateway.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            guard.handle(&req, registry, transport, secrets)
-        }
+        Ok(req) => dispatch_request(&req, registry, transport, secrets, gateway, batch),
         Err(err) => GatewayResponse::from_http(HttpResponse::error(
             err.status,
             err.message,
@@ -1685,6 +1978,51 @@ fn handle_connection(
                 body: outcome.body,
             };
             write_http_response(&mut stream, &response)
+        }
+    }
+}
+
+/// Execute one parsed request, optionally through the request-batching
+/// coalescer (singleflight for identical concurrent non-streaming chat calls).
+fn dispatch_request(
+    req: &HttpRequest,
+    registry: &Registry,
+    transport: &dyn ChatTransport,
+    secrets: &dyn SecretStoreBackend,
+    gateway: &Mutex<Gateway>,
+    batch: Option<&Arc<BatchCoalescer>>,
+) -> GatewayResponse {
+    let begin = batch.and_then(|coalescer| {
+        BatchCoalescer::key_for(req).map(|key| (Arc::clone(coalescer), coalescer.begin(key)))
+    });
+    match begin {
+        Some((_, BatchBegin::Wait(slot))) => {
+            let stored = BatchCoalescer::wait(&slot);
+            let resp = HttpResponse {
+                status: stored.status,
+                headers: stored.headers,
+                body: stored.body,
+            }
+            .with_header("x-umr-batch", "coalesced");
+            GatewayResponse::from_http(resp)
+        }
+        Some((coalescer, BatchBegin::Lead { key, slot })) => {
+            let out = {
+                let mut guard = match gateway.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                guard.handle(req, registry, transport, secrets)
+            };
+            coalescer.finish(&key, &slot, &out);
+            out
+        }
+        None => {
+            let mut guard = match gateway.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.handle(req, registry, transport, secrets)
         }
     }
 }
@@ -2370,14 +2708,38 @@ mod tests {
         assert!(v["models"].get("p1/m1").is_none());
     }
 
+    fn stream_outcome(body: &'static str) -> Result<TransportStream, TransportError> {
+        Ok(TransportStream {
+            status: 200,
+            body: Box::new(Cursor::new(body.as_bytes().to_vec())),
+            headers: vec![],
+        })
+    }
+
     #[test]
-    fn stream_true_non_openai_protocol_returns_501_naming_protocol() {
+    fn stream_true_translates_non_openai_protocols() {
         let secrets = InMemorySecretStore::new();
-        for protocol in [
-            ProtocolId::anthropic_messages(),
-            ProtocolId::gemini(),
-            ProtocolId::openai_responses(),
-        ] {
+        let cases = [
+            (
+                ProtocolId::anthropic_messages(),
+                "http://p1.example/v1/messages",
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+                "hi",
+            ),
+            (
+                ProtocolId::gemini(),
+                "http://p1.example/v1beta/models/p1/m1:streamGenerateContent?alt=sse",
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+                "hi",
+            ),
+            (
+                ProtocolId::openai_responses(),
+                "http://p1.example/v1/responses",
+                "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\"}}\n\n",
+                "hi",
+            ),
+        ];
+        for (protocol, expected_url, upstream_sse, expected_text) in cases {
             let mut r = Registry::new();
             r.providers.insert(
                 "p1".into(),
@@ -2391,17 +2753,59 @@ mod tests {
             r.models.insert("m1".into(), Model::new("M1", ["misc"]));
             r.deployments
                 .insert("d1".into(), Deployment::new("m1", "p1", "p1/m1"));
-            let transport = FakeTransport::streaming(vec![]);
+            let transport = FakeTransport::streaming(vec![stream_outcome(upstream_sse)]);
             let mut gw = Gateway::new();
             let resp = gw.handle(&stream_chat_request("m1"), &r, &transport, &secrets);
-            assert_eq!(resp.status, 501, "protocol {protocol}");
-            assert!(!resp.is_streaming());
-            let v = body_json(&resp);
-            let message = v["error"]["message"].as_str().unwrap();
-            assert!(message.contains(&protocol.to_string()), "{message}");
-            assert!(message.contains("streaming is not supported"));
-            assert!(transport.calls().is_empty());
+            assert_eq!(resp.status, 200, "protocol {protocol}");
+            assert!(resp.is_streaming());
+            let calls = transport.calls();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].url, expected_url, "protocol {protocol}");
+            if protocol != ProtocolId::gemini() {
+                assert_eq!(calls[0].body["stream"], true, "protocol {protocol}");
+            }
+            let mut body = resp.stream.expect("stream body");
+            let mut got = String::new();
+            body.read_to_string(&mut got).unwrap();
+            assert!(
+                got.contains("chat.completion.chunk"),
+                "protocol {protocol}: {got}"
+            );
+            assert!(got.contains(expected_text), "protocol {protocol}: {got}");
+            assert!(
+                got.ends_with("data: [DONE]\n\n"),
+                "protocol {protocol}: {got}"
+            );
         }
+    }
+
+    #[test]
+    fn stream_true_unknown_protocol_returns_501_naming_protocol() {
+        let secrets = InMemorySecretStore::new();
+        let protocol = ProtocolId("custom-proto".to_string());
+        let mut r = Registry::new();
+        r.providers.insert(
+            "p1".into(),
+            Provider::hosted(
+                "P1",
+                protocol.clone(),
+                "http://p1.example",
+                Authentication::None,
+            ),
+        );
+        r.models.insert("m1".into(), Model::new("M1", ["misc"]));
+        r.deployments
+            .insert("d1".into(), Deployment::new("m1", "p1", "p1/m1"));
+        let transport = FakeTransport::streaming(vec![]);
+        let mut gw = Gateway::new();
+        let resp = gw.handle(&stream_chat_request("m1"), &r, &transport, &secrets);
+        assert_eq!(resp.status, 501);
+        assert!(!resp.is_streaming());
+        let v = body_json(&resp);
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(message.contains("custom-proto"), "{message}");
+        assert!(message.contains("streaming is not supported"));
+        assert!(transport.calls().is_empty());
     }
 
     #[test]
@@ -2643,6 +3047,61 @@ mod tests {
     }
 
     #[test]
+    fn cache_serves_second_identical_nonstreaming_request() {
+        let r = single_registry();
+        let transport = FakeTransport::new(vec![ok_response(&openai_body())]);
+        let secrets = InMemorySecretStore::new();
+        let mut gw = Gateway::new().with_cache(CacheConfig::default());
+        let first = gw.handle(&chat_request("m1"), &r, &transport, &secrets);
+        assert_eq!(first.status, 200);
+        assert_eq!(first.header("x-umr-cache"), Some("miss"));
+        assert_eq!(transport.calls().len(), 1);
+        let second = gw.handle(&chat_request("m1"), &r, &transport, &secrets);
+        assert_eq!(second.status, 200);
+        assert_eq!(second.header("x-umr-cache"), Some("hit"));
+        assert_eq!(
+            transport.calls().len(),
+            1,
+            "second request served from cache"
+        );
+    }
+
+    #[test]
+    fn batch_coalescer_singleflights_identical_requests() {
+        let coalescer = Arc::new(BatchCoalescer::new());
+        let req = chat_request("m1");
+        let key = BatchCoalescer::key_for(&req).expect("key for chat request");
+        let mut stream = chat_request("m1");
+        stream.body = br#"{"model":"m1","stream":true,"messages":[]}"#.to_vec();
+        assert!(BatchCoalescer::key_for(&stream).is_none());
+
+        match coalescer.begin(key.clone()) {
+            BatchBegin::Lead { key: k, slot } => {
+                let c2 = Arc::clone(&coalescer);
+                let waiter = std::thread::spawn(move || match c2.begin(k) {
+                    BatchBegin::Wait(slot2) => BatchCoalescer::wait(&slot2),
+                    _ => panic!("expected follower"),
+                });
+                std::thread::sleep(Duration::from_millis(30));
+                let resp = GatewayResponse {
+                    status: 200,
+                    headers: vec![("x-test".into(), "1".into())],
+                    body: b"{\"ok\":true}".to_vec(),
+                    stream: None,
+                };
+                coalescer.finish(&key, &slot, &resp);
+                let stored = waiter.join().unwrap();
+                assert_eq!(stored.status, 200);
+                assert_eq!(stored.body, b"{\"ok\":true}".to_vec());
+                assert_eq!(stored.headers[0].0, "x-test");
+            }
+            _ => panic!("expected leader"),
+        }
+        let key2 = BatchCoalescer::key_for(&req).unwrap();
+        assert!(matches!(coalescer.begin(key2), BatchBegin::Lead { .. }));
+    }
+
+    #[test]
     fn host_and_origin_headers_are_checked() {
         let r = single_registry();
         let transport = FakeTransport::new(vec![ok_response(&openai_body())]);
@@ -2694,6 +3153,78 @@ mod tests {
         assert_eq!(second.status, 503);
         assert_eq!(second.header("x-umr-attempts"), Some("0"));
         assert_eq!(transport.calls().len(), 1);
+    }
+
+    #[test]
+    fn client_4xx_errors_do_not_open_circuit_breaker() {
+        let r = single_registry();
+        let bad_body =
+            "{\"error\":{\"message\":\"invalid reasoning\",\"type\":\"invalid_request_error\"}}";
+        let transport = FakeTransport::new(vec![
+            Ok(UpstreamResponse {
+                status: 400,
+                body: bad_body.to_string(),
+                headers: vec![],
+            }),
+            ok_response(&openai_body()),
+        ]);
+        let secrets = InMemorySecretStore::new();
+        // threshold 1: if 4xx tripped the breaker, the second call would 503.
+        let mut gw = Gateway::with_breaker(CircuitBreaker::new(1, Duration::from_secs(60)));
+        let first = gw.handle(&chat_request("m1"), &r, &transport, &secrets);
+        assert_eq!(first.status, 400);
+        assert_eq!(first.header("x-umr-attempts"), Some("1"));
+        assert_eq!(
+            gw.breaker().state("p1"),
+            crate::circuit::CircuitState::Closed
+        );
+        let second = gw.handle(&chat_request("m1"), &r, &transport, &secrets);
+        assert_eq!(second.status, 200);
+        assert_eq!(transport.calls().len(), 2);
+
+        // Same for streaming: a 400 before streaming starts leaves the breaker closed.
+        let stream_transport = FakeTransport::streaming(vec![Ok(TransportStream {
+            status: 400,
+            body: Box::new(Cursor::new(bad_body.as_bytes().to_vec())),
+            headers: vec![],
+        })]);
+        let mut gw = Gateway::with_breaker(CircuitBreaker::new(1, Duration::from_secs(60)));
+        let first = gw.handle(&stream_chat_request("m1"), &r, &stream_transport, &secrets);
+        assert_eq!(first.status, 400);
+        assert_eq!(
+            gw.breaker().state("p1"),
+            crate::circuit::CircuitState::Closed
+        );
+    }
+
+    #[test]
+    fn missing_secret_does_not_open_circuit_breaker() {
+        let mut r = single_registry();
+        r.providers.get_mut("p1").unwrap().authentication = Authentication::Bearer {
+            secret_ref: umr_core::secret::SecretRef::keychain("umr/missing-test-key"),
+        };
+        let transport = FakeTransport::new(vec![]);
+        // Empty in-memory store: secret resolution fails.
+        let secrets = InMemorySecretStore::new();
+        let mut gw = Gateway::with_breaker(CircuitBreaker::new(1, Duration::from_secs(60)));
+
+        let first = gw.handle(&chat_request("m1"), &r, &transport, &secrets);
+        assert_eq!(first.status, 502);
+        assert_eq!(first.header("x-umr-attempts"), Some("1"));
+        let message = body_json(&first)["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(message.contains("secret resolution failed"), "{message}");
+        assert_eq!(
+            gw.breaker().state("p1"),
+            crate::circuit::CircuitState::Closed
+        );
+
+        let second = gw.handle(&chat_request("m1"), &r, &transport, &secrets);
+        assert_eq!(second.status, 502);
+        assert_eq!(second.header("x-umr-attempts"), Some("1"));
+        assert!(transport.calls().is_empty());
     }
 
     #[test]

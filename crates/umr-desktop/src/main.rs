@@ -327,7 +327,11 @@ fn start_loopback_api(registry: PathBuf, port: u16) -> (String, u16) {
         }
     };
 
-    let api = Arc::new(Api::new(registry).with_secrets_backend(umr_api::platform_secret_backend()));
+    let api = Arc::new(
+        Api::new(registry)
+            .with_secrets_backend(umr_api::platform_secret_backend())
+            .with_external_gateway_probe(umr_api::DEFAULT_GATEWAY_PORT),
+    );
     std::thread::Builder::new()
         .name("umr-api-loopback".to_string())
         .spawn(move || {
@@ -576,14 +580,30 @@ fn refresh_gateway_status<R: tauri::Runtime>(
                 .get("running")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let external = value.get("managed").and_then(|v| v.as_str()) == Some("external");
             if running {
                 let url = value.get("url").and_then(|v| v.as_str()).unwrap_or("");
-                let label = if url.is_empty() {
+                let label = if external {
+                    if url.is_empty() {
+                        "Gateway: running (background service)".to_string()
+                    } else {
+                        format!("Gateway: running (background service) — {url}")
+                    }
+                } else if url.is_empty() {
                     "Gateway: running".to_string()
                 } else {
                     format!("Gateway: running — {url}")
                 };
-                set_gateway_menu(app, status_item, start_item, stop_item, &label, false, true);
+                // External service: never offer Stop (the app does not own it).
+                set_gateway_menu(
+                    app,
+                    status_item,
+                    start_item,
+                    stop_item,
+                    &label,
+                    false,
+                    !external,
+                );
             } else {
                 set_gateway_menu(
                     app,
@@ -625,6 +645,7 @@ fn show_gateway_error<R: tauri::Runtime>(
                 .get("running")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let external = value.get("managed").and_then(|v| v.as_str()) == Some("external");
             set_gateway_menu(
                 app,
                 status_item,
@@ -632,7 +653,7 @@ fn show_gateway_error<R: tauri::Runtime>(
                 stop_item,
                 &label,
                 !running,
-                running,
+                running && !external,
             );
         }
         Err(_) => set_gateway_menu(

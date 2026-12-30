@@ -13,19 +13,28 @@ async function showGateway(notice) {
 
 function renderGateway(status, notice) {
   const running = !!status.running;
+  const external = status.managed === "external";
   let html = pageHeader("Gateway", "Loopback OpenAI-compatible inference gateway");
   if (notice) html += notice;
   html += '<div class="card">';
   html += "<p>Status: " +
-    (running ? badge("Running", "ok") : badge("Stopped", "muted")) + "</p>";
+    (running
+      ? badge(external ? "Running (background service)" : "Running", "ok")
+      : badge("Stopped", "muted")) + "</p>";
   if (running && status.url) {
     const base = String(status.url).replace(/\/$/, "");
     const modelsUrl = base + "/v1/models";
     html +=
       "<p>URL: <code>" + esc(base + "/") + "</code> " +
-      '· <a href="' + esc(modelsUrl) + '" target="_blank" rel="noopener">/v1/models</a></p>' +
-      '<p class="state">Loopback only (127.0.0.1). Stop the gateway when you no longer need it.</p>' +
-      '<div class="row"><button id="gateway-stop-btn" class="btn btn-danger">Stop gateway…</button></div>';
+      '· <a href="' + esc(modelsUrl) + '" target="_blank" rel="noopener">/v1/models</a></p>';
+    if (external) {
+      html +=
+        '<p class="state">Running as an external background service (launchd/systemd). It keeps serving coding agents when the app restarts; manage or stop it via the installed service unit.</p>';
+    } else {
+      html +=
+        '<p class="state">Loopback only (127.0.0.1). Stop the gateway when you no longer need it.</p>' +
+        '<div class="row"><button id="gateway-stop-btn" class="btn btn-danger">Stop gateway…</button></div>';
+    }
   } else {
     html +=
       '<div class="row">' +
@@ -57,9 +66,12 @@ function renderGateway(status, notice) {
         const res = await api("/api/v1/gateway/start", {
           body: { port: port, confirm: true }
         });
+        const already = res.already_running
+          ? (res.managed === "external" ? " (already running as a background service)" : " (was already running)")
+          : "";
         await showGateway(
           '<div class="notice notice-ok">Gateway started at <code>' + esc(res.url) + "</code>" +
-          (res.already_running ? " (was already running)" : "") + ".</div>"
+          already + ".</div>"
         );
       } catch (err) {
         await showGateway(

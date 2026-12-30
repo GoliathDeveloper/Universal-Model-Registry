@@ -22,6 +22,50 @@ pub mod keychain;
 #[cfg(all(feature = "keychain", target_os = "macos"))]
 pub use keychain::KeychainSecretStore;
 
+/// Pure command builders for the Windows/Linux OS credential backends
+/// (always compiled so their shapes are unit-testable on any host).
+pub mod os_builders;
+
+#[cfg(all(feature = "keychain", target_os = "windows"))]
+pub mod windows_credential;
+
+#[cfg(all(feature = "keychain", target_os = "windows"))]
+pub use windows_credential::WindowsCredentialStore;
+
+#[cfg(all(feature = "keychain", target_os = "linux"))]
+pub mod linux_secret_service;
+
+#[cfg(all(feature = "keychain", target_os = "linux"))]
+pub use linux_secret_service::LinuxSecretServiceStore;
+
+/// Platform OS credential-store backend for production binaries.
+///
+/// * macOS → Keychain (`security` CLI)
+/// * Windows → Credential Manager (`PasswordVault` via Windows PowerShell)
+/// * Linux → Secret Service (`secret-tool` / libsecret)
+/// * other targets, or builds without the `keychain` feature → in-memory store
+pub fn platform_secret_backend() -> std::sync::Arc<dyn SecretStoreBackend> {
+    #[cfg(all(feature = "keychain", target_os = "macos"))]
+    {
+        std::sync::Arc::new(KeychainSecretStore)
+    }
+    #[cfg(all(feature = "keychain", target_os = "windows"))]
+    {
+        std::sync::Arc::new(WindowsCredentialStore)
+    }
+    #[cfg(all(feature = "keychain", target_os = "linux"))]
+    {
+        std::sync::Arc::new(LinuxSecretServiceStore)
+    }
+    #[cfg(not(all(
+        feature = "keychain",
+        any(target_os = "macos", target_os = "windows", target_os = "linux")
+    )))]
+    {
+        std::sync::Arc::new(InMemorySecretStore::new())
+    }
+}
+
 /// Backend that can fetch a raw secret for a reference.
 ///
 /// Implementations wrap OS keychains, environment variables, or an external

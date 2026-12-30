@@ -11,10 +11,12 @@ name = "umr"
 path = "src/main.rs"
 
 [features]
-# Opt-in proxy that enables the `keychain` feature of `umr-secrets` (and thus
-# the `KeychainSecretStore` macOS backend). Left off by default so that the
-# default build and tests never touch a keychain; downstream code gates every
-# keychain reference on `#[cfg(all(feature = "keychain", target_os = "macos"))]`.
+# Enables the platform OS credential-store backend in `umr-secrets` (macOS
+# Keychain, Windows Credential Manager, Linux Secret Service). Enabled by
+# default for the CLI application binary so `umr serve` and `umr usage` can
+# resolve `keychain:` secret references out of the box; builds that must never
+# touch an OS keychain can pass `--no-default-features`.
+default = ["keychain"]
 keychain = ["umr-secrets/keychain"]
 
 [dependencies]

@@ -31,12 +31,12 @@ use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
 
+use crate::SqliteUsageStore;
 use umr_core::registry::{Registry, RegistrySettings};
 use umr_gateway::canonical::Usage;
 use umr_gateway::usage_sink::{
     CompletedRequest, Completeness as GatewayCompleteness, CompletionStatus, UsageSink,
 };
-use umr_storage::SqliteUsageStore;
 use umr_usage::billing::response_metadata::classify_response_metadata;
 use umr_usage::cost::major_units_to_nanos;
 use umr_usage::event::{

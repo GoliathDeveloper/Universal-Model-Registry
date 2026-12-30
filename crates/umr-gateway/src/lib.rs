@@ -45,6 +45,7 @@ pub mod least_loaded;
 pub mod resolver;
 pub mod router;
 pub mod server;
+pub mod stream_translate;
 pub mod target;
 pub mod transport;
 pub mod usage;
@@ -66,12 +67,16 @@ pub use least_loaded::LeastLoaded;
 pub use resolver::{resolve_candidates, Candidate};
 pub use router::{RoundRobin, Router, SelectionError};
 pub use server::{
-    parse_http_request, serve, serve_with_auth, serve_with_sink, serve_with_sink_and_auth, spawn,
-    spawn_with_auth, spawn_with_sink, spawn_with_sink_and_auth, write_http_response,
-    write_stream_response, Gateway, GatewayHandle, GatewayRemoteAuth, GatewayResponse,
+    parse_http_request, serve, serve_with_auth, serve_with_options, serve_with_sink,
+    serve_with_sink_and_auth, spawn, spawn_with_auth, spawn_with_sink, spawn_with_sink_and_auth,
+    spawn_with_sink_and_options, write_http_response, write_stream_response, BatchCoalescer,
+    CacheConfig, Gateway, GatewayHandle, GatewayOptions, GatewayRemoteAuth, GatewayResponse,
     HttpParseError, HttpRequest, HttpResponse, MAX_BODY_BYTES,
 };
-pub use target::{auth_headers, effective_endpoint, effective_protocol, route_url, AuthHeader};
+pub use stream_translate::{StreamProtocol, StreamTranslator, TranslatedStreamReader};
+pub use target::{
+    auth_headers, effective_endpoint, effective_protocol, route_url, route_url_stream, AuthHeader,
+};
 pub use transport::{
     response_header, ChatTransport, ReqwestTransport, TransportError, TransportStream,
     UpstreamResponse,

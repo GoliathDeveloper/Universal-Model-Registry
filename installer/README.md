@@ -49,6 +49,61 @@ launchctl load ~/Library/LaunchAgents/local.umr.sync.plist
 `<StartInterval>` is 60 seconds. On first launch the daemon also fires
 (`<RunAtLoad>true</RunAtLoad>`).
 
+## Gateway background service (keep coding agents connected)
+
+Running the inference gateway as its own OS service keeps
+`http://127.0.0.1:8765/v1` available across desktop app restarts and rebuilds.
+The standalone `umr serve` service also records completed-request usage events
+into the same operational SQLite ledger the desktop app uses, and the desktop
+app detects the external gateway and reports it as **running (background
+service)** instead of trying to own the port.
+
+Build/install the CLI binary first (the `keychain` feature is enabled by
+default for `umr-cli`, so `keychain:` secret references resolve):
+
+```sh
+cargo build --release -p umr-cli
+install -m 0755 target/release/umr ~/.local/bin/umr
+```
+
+### macOS — launchd
+
+Edit the binary path in `installer/launchd/local.umr.gateway.plist` if `umr`
+is not at `/usr/local/bin/umr` (for example `~/.local/bin/umr`), then:
+
+```sh
+cp installer/launchd/local.umr.gateway.plist ~/Library/LaunchAgents/
+launchctl load -w ~/Library/LaunchAgents/local.umr.gateway.plist
+curl -s http://127.0.0.1:8765/v1/usage
+```
+
+It starts at login (`RunAtLoad`) and restarts on exit (`KeepAlive`). After
+rebuilding the `umr` binary, restart only the gateway:
+
+```sh
+launchctl kickstart -k gui/$(id -u)/local.umr.gateway
+```
+
+Disable it with `launchctl unload -w ~/Library/LaunchAgents/local.umr.gateway.plist`.
+Set `auto_start_gateway` to `false` in `~/.config/umr/desktop.json` so the
+desktop app does not try to start a second gateway on the same port.
+
+### Linux — systemd (user)
+
+```sh
+cp installer/systemd/umr-gateway.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now umr-gateway.service
+curl -s http://127.0.0.1:8765/v1/usage
+```
+
+Restart after rebuilding with
+`systemctl --user restart umr-gateway.service`; disable with
+`systemctl --user disable --now umr-gateway.service`.
+
+The gateway loads the registry at startup; restart the service after registry
+changes (models/deployments/providers) to pick them up.
+
 ## Notes
 
 - Both units are **read-only** against the registry (they run `local check`).

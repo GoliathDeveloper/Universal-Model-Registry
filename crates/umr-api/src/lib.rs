@@ -71,7 +71,7 @@ use umr_providers::{
 
 pub mod assets;
 pub mod usage_routes;
-pub mod usage_sink_bridge;
+pub use umr_storage::usage_sink_bridge;
 
 /// Maximum accepted request body (8 MiB), shared with the gateway codec.
 pub const MAX_BODY_BYTES_LIMIT: usize = MAX_BODY_BYTES;
@@ -83,7 +83,7 @@ const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 static BACKUP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Default loopback port for an in-interface started gateway.
-const DEFAULT_GATEWAY_PORT: u16 = 8765;
+pub const DEFAULT_GATEWAY_PORT: u16 = 8765;
 
 /// Pi provider extension source (UMR gateway discovery via `refreshModels`).
 const PI_EXTENSION_SOURCE: &str = include_str!("../../../extensions/pi/umr-gateway.ts");
@@ -205,6 +205,10 @@ pub struct Api {
     /// When true (non-loopback bind), every `/api/v1/*` request requires a
     /// valid admin-scope bearer token from the remote-access key store.
     require_auth: bool,
+    /// Optional loopback port probed for an externally-managed UMR gateway
+    /// (standalone `umr serve` background service). `None` disables probing
+    /// (default for tests); production binaries enable `DEFAULT_GATEWAY_PORT`.
+    external_gateway_port: Option<u16>,
 }
 
 impl std::fmt::Debug for Api {
@@ -254,7 +258,17 @@ impl Api {
             secrets_backend: Arc::new(umr_secrets::InMemorySecretStore::new()),
             openrouter_analytics_meta_cache: Mutex::new(None),
             require_auth: false,
+            external_gateway_port: None,
         }
+    }
+
+    /// Enable probing `127.0.0.1:<port>` for an externally-managed UMR gateway
+    /// (e.g. the `umr serve` launchd/systemd background service). When found,
+    /// status reports it as running (`managed: "external"`), start returns
+    /// `already_running`, and stop refuses to kill a service it does not own.
+    pub fn with_external_gateway_probe(mut self, port: u16) -> Self {
+        self.external_gateway_port = Some(port);
+        self
     }
 
     /// Inject a custom OpenRouter billing HTTP transport (tests/embedders).
@@ -653,6 +667,10 @@ impl Api {
                 require_method(method, "GET")?;
                 self.usage_summary(query)
             }
+            "/api/v1/usage/fx" => {
+                require_method(method, "GET")?;
+                usage_routes::usage_fx()
+            }
             "/api/v1/usage/reports" => {
                 require_method(method, "GET")?;
                 self.usage_reports(query)
@@ -686,6 +704,10 @@ impl Api {
             "/api/v1/usage/prune" => {
                 require_method(method, "POST")?;
                 self.usage_prune(req)
+            }
+            "/api/v1/usage/opencode-go/poll" => {
+                require_method(method, "POST")?;
+                self.usage_opencode_go_poll(req)
             }
             "/api/v1/usage/ingest/run" => {
                 require_method(method, "POST")?;
@@ -2593,6 +2615,16 @@ impl Api {
         if let Some(mut stale) = guard.take() {
             stale.stop();
         }
+        drop(guard);
+        if let Some((port, usage)) = self.external_gateway_status() {
+            return json!({
+                "running": true,
+                "url": format!("http://127.0.0.1:{port}"),
+                "port": port,
+                "managed": "external",
+                "usage": usage,
+            });
+        }
         json!({
             "running": false,
             "url": Value::Null,
@@ -2722,6 +2754,16 @@ impl Api {
         if let Some(mut stale) = guard.take() {
             stale.stop();
         }
+        drop(guard);
+        if let Some((port, _usage)) = self.external_gateway_status() {
+            return json!({
+                "running": true,
+                "url": format!("http://127.0.0.1:{port}"),
+                "port": port,
+                "managed": "external",
+                "note": "The inference gateway is running as a background service on loopback (not managed by this app).",
+            });
+        }
         json!({
             "running": false,
             "url": Value::Null,
@@ -2730,6 +2772,13 @@ impl Api {
                 "The inference gateway is stopped. Start it on 127.0.0.1 (default port {DEFAULT_GATEWAY_PORT}) to serve /v1/models and /v1/chat/completions."
             ),
         })
+    }
+
+    /// Probe the configured external gateway port (if enabled) and return the
+    /// port + `/v1/usage` JSON when a UMR gateway answers.
+    fn external_gateway_status(&self) -> Option<(u16, Value)> {
+        let port = self.external_gateway_port?;
+        probe_external_gateway(port).map(|usage| (port, usage))
     }
 
     fn get_gateway_status(&self) -> Result<Value, ApiError> {
@@ -2751,6 +2800,18 @@ impl Api {
             },
         };
 
+        let opt_bool = |name: &str| -> Result<bool, ApiError> {
+            match body.get(name) {
+                None | Some(Value::Null) => Ok(false),
+                Some(Value::Bool(b)) => Ok(*b),
+                Some(_) => Err(ApiError::bad_request(format!(
+                    "field '{name}' must be a boolean"
+                ))),
+            }
+        };
+        let cache = opt_bool("cache")?;
+        let batch = opt_bool("batch")?;
+
         let mut guard = self.lock_gateway();
         if let Some(handle) = guard.as_ref() {
             if handle.is_running() {
@@ -2764,6 +2825,22 @@ impl Api {
         }
         if let Some(mut stale) = guard.take() {
             stale.stop();
+        }
+
+        // If the requested port already serves an externally-managed UMR
+        // gateway (standalone `umr serve` service), treat it as already running
+        // instead of fighting it for the socket.
+        if self.external_gateway_port.is_some()
+            && port != 0
+            && probe_external_gateway(port).is_some()
+        {
+            return Ok(json!({
+                "running": true,
+                "url": format!("http://127.0.0.1:{port}"),
+                "port": port,
+                "already_running": true,
+                "managed": "external",
+            }));
         }
 
         let registry = self.load_or_new()?;
@@ -2792,12 +2869,17 @@ impl Api {
                     usage_sink_bridge::BridgeSettings::default()
                 }
             });
-        let handle = umr_gateway::server::spawn_with_sink(
+        let handle = umr_gateway::server::spawn_with_sink_and_options(
             listener,
             registry,
             Arc::new(ReqwestTransport::default()),
             Arc::clone(&self.secrets_backend),
             Arc::new(sink_bridge),
+            umr_gateway::GatewayOptions {
+                remote_auth: None,
+                cache: cache.then(umr_gateway::CacheConfig::default),
+                batch,
+            },
         )
         .map_err(|e| ApiError::internal(format!("failed to start gateway: {e}")))?;
         let url = handle.url();
@@ -2826,6 +2908,12 @@ impl Api {
         drop(guard);
         if stopped {
             self.record_run("gateway_stop", json!({}));
+            return Ok(json!({ "running": false }));
+        }
+        if let Some((port, _usage)) = self.external_gateway_status() {
+            return Err(ApiError::conflict(format!(
+                "the inference gateway on 127.0.0.1:{port} is managed by an external background service; stop that service instead (launchctl/systemctl)"
+            )));
         }
         Ok(json!({ "running": false }))
     }
@@ -2840,6 +2928,51 @@ impl Drop for Api {
         if let Some(mut handle) = guard.take() {
             handle.stop();
         }
+    }
+}
+
+/// Best-effort probe of an externally-managed loopback UMR gateway: sends
+/// `GET /v1/usage` over a short-timeout `TcpStream` and returns the parsed
+/// usage JSON only when a UMR gateway answers 200 with the expected shape.
+fn probe_external_gateway(port: u16) -> Option<Value> {
+    use std::io::{Read, Write};
+    let socket_addr = format!("127.0.0.1:{port}")
+        .parse::<std::net::SocketAddr>()
+        .ok()?;
+    let mut stream = TcpStream::connect_timeout(&socket_addr, Duration::from_millis(200)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let request = format!(
+        "GET /v1/usage HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if raw.len() > 512 * 1024 {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    let status = head.lines().next()?.split_whitespace().nth(1)?;
+    if status != "200" {
+        return None;
+    }
+    let value: Value = serde_json::from_str(body.trim()).ok()?;
+    // Confirm this is a UMR gateway usage payload, not an arbitrary server.
+    if value.get("requests").is_some() && value.get("total_tokens").is_some() {
+        Some(value)
+    } else {
+        None
     }
 }
 
@@ -4564,14 +4697,7 @@ fn restrict_file(_path: &Path) -> io::Result<()> {
 /// always resolve directly from the process environment and never touch a
 /// backend.
 pub fn platform_secret_backend() -> Arc<dyn umr_secrets::SecretStoreBackend> {
-    #[cfg(target_os = "macos")]
-    {
-        Arc::new(umr_secrets::KeychainSecretStore)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Arc::new(umr_secrets::InMemorySecretStore::new())
-    }
+    umr_secrets::platform_secret_backend()
 }
 
 pub fn is_loopback_host(host: &str) -> bool {
@@ -7117,6 +7243,140 @@ mod tests {
         assert!(v["url"].is_null());
         assert!(v["port"].is_null());
         assert!(v["note"].is_string());
+    }
+
+    /// Minimal loopback HTTP server answering every request with `body`, used
+    /// to exercise external-gateway detection without binding port 8765.
+    struct FakeExternalGateway {
+        port: u16,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakeExternalGateway {
+        fn usage(requests: u64) -> Self {
+            let body = json!({
+                "requests": requests,
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "total_tokens": 15,
+                "estimated_cost": 0.0,
+                "currency": "USD",
+                "last_latency_ms": 0.0,
+                "providers": {},
+                "models": {},
+            })
+            .to_string();
+            Self::start(body)
+        }
+
+        fn start(body: String) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake gateway");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let port = listener.local_addr().expect("addr").port();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                use std::io::Write;
+                while !thread_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                            let mut buf = [0u8; 2048];
+                            let _ = stream.read(&mut buf);
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                port,
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for FakeExternalGateway {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[test]
+    fn gateway_status_and_stats_detect_external_background_service() {
+        let (_dir, base_api) = setup("external-status");
+        let fake = FakeExternalGateway::usage(7);
+        let api = base_api.with_external_gateway_probe(fake.port);
+
+        let status = gateway_status(&api);
+        assert_eq!(status["running"], true);
+        assert_eq!(status["managed"], "external");
+        assert_eq!(status["port"], fake.port);
+        assert_eq!(status["url"], format!("http://127.0.0.1:{}", fake.port));
+
+        let resp = get(&api, "/api/v1/stats");
+        assert_eq!(resp.status, 200);
+        let stats = body_json(&resp);
+        assert_eq!(stats["gateway"]["running"], true);
+        assert_eq!(stats["gateway"]["managed"], "external");
+        assert_eq!(stats["gateway"]["usage"]["requests"], 7);
+        assert_eq!(stats["gateway"]["usage"]["total_tokens"], 15);
+
+        // A 200 JSON server that is not a UMR gateway is not misdetected.
+        let other = FakeExternalGateway::start("{\"ok\":true}".to_string());
+        let api_other = setup("external-not-umr")
+            .1
+            .with_external_gateway_probe(other.port);
+        let status = gateway_status(&api_other);
+        assert_eq!(status["running"], false);
+        assert!(status.get("managed").is_none());
+    }
+
+    #[test]
+    fn gateway_start_returns_already_running_for_external_service() {
+        let (_dir, base_api) = setup("external-start");
+        let fake = FakeExternalGateway::usage(1);
+        let api = base_api.with_external_gateway_probe(fake.port);
+
+        let resp = post(
+            &api,
+            "/api/v1/gateway/start",
+            json!({ "port": fake.port, "confirm": true }),
+        );
+        assert_eq!(resp.status, 200, "{}", resp.body_string());
+        let v = body_json(&resp);
+        assert_eq!(v["running"], true);
+        assert_eq!(v["already_running"], true);
+        assert_eq!(v["managed"], "external");
+        assert_eq!(v["port"], fake.port);
+        assert_eq!(v["url"], format!("http://127.0.0.1:{}", fake.port));
+        // No in-process gateway handle was created.
+        assert_eq!(gateway_status(&api)["managed"], "external");
+
+        // Stop refuses to kill an externally-managed gateway.
+        let resp = post(&api, "/api/v1/gateway/stop", json!({ "confirm": true }));
+        assert_eq!(resp.status, 409);
+        let msg = body_json(&resp)["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(msg.contains("background service"), "{msg}");
+        assert_eq!(gateway_status(&api)["running"], true);
     }
 
     #[test]

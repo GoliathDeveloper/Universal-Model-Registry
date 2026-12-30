@@ -145,6 +145,12 @@ impl Api {
         );
         let comparison = comparison_value(&inputs.events, &inputs.fixed_charges, &inputs.snapshots);
         let mut value = summary_value(&summary, Some(&comparison));
+        if let Some(target) = request.convert.as_deref() {
+            let fx = fx_conversion_value(&summary.currency_totals, target)?;
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("fx".into(), fx);
+            }
+        }
         if let Some(obj) = value.as_object_mut() {
             obj.insert(
                 "range".into(),
@@ -168,6 +174,12 @@ impl Api {
         );
         let comparison = comparison_value(&inputs.events, &inputs.fixed_charges, &inputs.snapshots);
         let mut value = report_value(&report, &comparison);
+        if let Some(target) = request.convert.as_deref() {
+            let fx = fx_conversion_value(&report.totals.currency_totals, target)?;
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("fx".into(), fx);
+            }
+        }
         if let Some(obj) = value.as_object_mut() {
             obj.insert(
                 "range".into(),
@@ -596,6 +608,46 @@ impl Api {
         Ok(value)
     }
 
+    /// `POST /api/v1/usage/opencode-go/poll` — poll the OpenCode Go allowance
+    /// usage endpoint once and persist any new snapshots + adapter health.
+    pub(crate) fn usage_opencode_go_poll(
+        &self,
+        req: &crate::HttpRequest,
+    ) -> Result<Value, ApiError> {
+        let _body = parse_json_body(req)?;
+        let reg = self.load_or_new()?;
+        if !reg.settings.record_usage_history {
+            return Ok(json!({
+                "recorded": false,
+                "observed_at": now_rfc3339_utc(),
+                "snapshots": 0,
+                "inserted": 0,
+            }));
+        }
+        let adapter = umr_usage::billing::opencode_go::default_adapter(
+            &self.home,
+            std::sync::Arc::clone(&self.secrets_backend),
+        );
+        let observed_at = now_rfc3339_utc();
+        let result = adapter.poll_once(self.openrouter_http.as_ref(), &observed_at);
+        let inserted = self
+            .usage_store
+            .insert_allowance_snapshots(result.snapshots.clone())
+            .map_err(map_usage_store_err)?;
+        self.usage_store
+            .upsert_adapter_health(result.health.clone())
+            .map_err(map_usage_store_err)?;
+        let error_text = result.error.clone().map(|e| e.to_string());
+        Ok(json!({
+            "recorded": true,
+            "observed_at": observed_at,
+            "snapshots": result.snapshots.len(),
+            "inserted": inserted,
+            "health": serde_json::to_value(&result.health).unwrap_or(Value::Null),
+            "error": error_text,
+        }))
+    }
+
     /// `POST /api/v1/usage/ingest/run` — run one/all registered agent usage
     /// adapters and (unless `dry_run`) record their events in the canonical
     /// ledger.
@@ -830,6 +882,8 @@ struct AnalyticsRequest {
     range: DateRange,
     filters: UsageFilters,
     currency: Option<String>,
+    /// Optional target currency for opt-in FX conversion of totals.
+    convert: Option<String>,
 }
 
 struct AnalyticsInputs {
@@ -1059,6 +1113,7 @@ fn parse_analytics_request(query: &str) -> Result<AnalyticsRequest, ApiError> {
     let mut range = DateRange::default();
     let mut filters = UsageFilters::default();
     let mut currency: Option<String> = None;
+    let mut convert: Option<String> = None;
 
     for (key, value) in query_params(query) {
         if value.is_empty() {
@@ -1083,6 +1138,17 @@ fn parse_analytics_request(query: &str) -> Result<AnalyticsRequest, ApiError> {
                     ));
                 }
                 currency = Some(normalized);
+            }
+            "convert" => {
+                let normalized = normalize_currency_key(Some(&value));
+                if normalized == umr_usage::money::UNSPECIFIED_CURRENCY
+                    || !is_valid_currency(&normalized)
+                {
+                    return Err(ApiError::bad_request(
+                        "query parameter 'convert' must be a 3-letter ISO-4217 code",
+                    ));
+                }
+                convert = Some(normalized);
             }
             "provider_id" => filters.provider_id = Some(value),
             "model_id" => filters.model_id = Some(value),
@@ -1134,7 +1200,53 @@ fn parse_analytics_request(query: &str) -> Result<AnalyticsRequest, ApiError> {
         range,
         filters,
         currency,
+        convert,
     })
+}
+
+/// Opt-in FX conversion block for totals when `?convert=<CUR>` is requested.
+fn fx_conversion_value(
+    totals: &umr_usage::money::CurrencyTotals,
+    target: &str,
+) -> Result<Value, ApiError> {
+    let table = umr_usage::fx::FxTable::load_default().map_err(|e| {
+        ApiError::bad_request(format!(
+            "FX conversion requested but the rate table is unavailable: {e}"
+        ))
+    })?;
+    let conversion = table
+        .convert_totals(totals, target)
+        .map_err(|e| ApiError::bad_request(format!("FX conversion into '{target}' failed: {e}")))?;
+    serde_json::to_value(&conversion)
+        .map_err(|e| ApiError::internal(format!("failed to serialize FX conversion: {e}")))
+}
+
+/// `GET /api/v1/usage/fx` — show the configured FX rate table (never secrets).
+pub(crate) fn usage_fx() -> Result<Value, ApiError> {
+    let path = umr_usage::fx::default_fx_rates_path();
+    let path_str = path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    match path.as_deref().map(umr_usage::fx::FxTable::load_from) {
+        Some(Ok(table)) => Ok(json!({
+            "configured": true,
+            "path": path_str,
+            "table": table.to_json_value(),
+        })),
+        Some(Err(err)) => Ok(json!({
+            "configured": false,
+            "path": path_str,
+            "table": Value::Null,
+            "error": err.to_string(),
+        })),
+        None => Ok(json!({
+            "configured": false,
+            "path": path_str,
+            "table": Value::Null,
+            "error": "could not resolve a home directory for the FX rate table",
+        })),
+    }
 }
 
 fn parse_dimension(raw: &str) -> Result<Dimension, ApiError> {
@@ -4094,11 +4206,17 @@ mod tests {
         assert_eq!(resp.status, 200, "{}", body_text(&resp));
         let v = json_body(&resp);
         let adapters = v["adapters"].as_array().unwrap();
-        assert_eq!(adapters.len(), 8);
+        assert_eq!(adapters.len(), adapter_ids().len());
         for adapter in adapters {
-            assert_eq!(adapter["detection"]["status"], "no_data");
-            assert!(adapter["detection"]["reason"].is_string());
-            assert_eq!(adapter["events_parsed"], 0);
+            let id = adapter["adapter_id"].as_str().unwrap_or_default();
+            if id == "devin" {
+                // Cloud-only agent: no local log source implemented.
+                assert_eq!(adapter["detection"]["status"], "unsupported", "{id}");
+            } else {
+                assert_eq!(adapter["detection"]["status"], "no_data", "{id}");
+            }
+            assert!(adapter["detection"]["reason"].is_string(), "{id}");
+            assert_eq!(adapter["events_parsed"], 0, "{id}");
         }
         assert_eq!(v["totals"]["parsed"], 0);
 
@@ -4318,6 +4436,46 @@ mod tests {
             "/api/v1/usage/openrouter/connect",
             json!({"secret_ref": secret_ref, "kind": kind, "confirm": true}),
         )
+    }
+
+    #[test]
+    fn opencode_go_poll_stores_snapshots_and_health() {
+        let (dir, api, http, _backend) = or_api("opencode-go-poll");
+        let cred_dir = dir
+            .path
+            .join(".local")
+            .join("share")
+            .join("opencode-console");
+        std::fs::create_dir_all(&cred_dir).unwrap();
+        std::fs::write(
+            cred_dir.join("credential.json"),
+            r#"{"access":"oc_test_token","expires":9999999999999}"#,
+        )
+        .unwrap();
+        http.set_route(
+            "inference/go/v1/usage",
+            200,
+            include_str!("../../umr-adapters/tests/fixtures/usage/opencode_go_usage.json"),
+        );
+        let resp = post_json(&api, "/api/v1/usage/opencode-go/poll", json!({}));
+        assert_eq!(
+            resp.status,
+            200,
+            "body: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        let v = json_body(&resp);
+        assert_eq!(v["recorded"], true);
+        assert_eq!(v["snapshots"], 3);
+        assert_eq!(v["inserted"], 3);
+        assert!(v["error"].is_null());
+        assert!(v["health"].is_object());
+        assert!(http.request_count() >= 1);
+        let snaps = api
+            .usage_store()
+            .latest_allowance_snapshots("opencode-go")
+            .unwrap();
+        assert!(!snaps.is_empty());
     }
 
     fn delete_json(api: &Api, path: &str, body: Value) -> HttpResponse {

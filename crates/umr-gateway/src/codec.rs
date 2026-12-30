@@ -138,14 +138,44 @@ impl ProtocolCodec for OpenAiChatCodec {
     }
 
     fn encode_request(&self, req: &ChatRequest) -> Result<EncodedRequest, CodecError> {
-        let payload = serde_json::to_value(req).map_err(|e| CodecError::Encode {
+        let mut payload = serde_json::to_value(req).map_err(|e| CodecError::Encode {
             protocol: self.protocol().0,
             message: e.to_string(),
         })?;
+        let mut report = TranslationReport::default();
+        // Canonical `reasoning` collapses OpenAI's `reasoning_effort` string
+        // and a structured `reasoning` object into one field. On the OpenAI
+        // Chat Completions wire a bare string belongs in `reasoning_effort`;
+        // emitting it as `reasoning` is rejected by upstreams that validate
+        // `reasoning` as an object (e.g. `invalid_reasoning`).
+        if let Some(reasoning) = &req.reasoning {
+            if let Some(obj) = payload.as_object_mut() {
+                match reasoning {
+                    serde_json::Value::String(effort) => {
+                        obj.remove("reasoning");
+                        obj.insert(
+                            "reasoning_effort".to_string(),
+                            serde_json::Value::String(effort.clone()),
+                        );
+                    }
+                    serde_json::Value::Object(_) => {
+                        // Structured reasoning object passes through as `reasoning`.
+                    }
+                    _ => {
+                        obj.remove("reasoning");
+                        report.push_unsupported(Feature::Reasoning);
+                        report.push_warning(
+                            "reasoning controls must be a string effort or an object; omitted"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
         Ok(EncodedRequest {
             protocol: self.protocol(),
             payload,
-            report: TranslationReport::default(),
+            report,
         })
     }
 
@@ -547,10 +577,8 @@ impl ProtocolCodec for GeminiCodec {
         }
 
         if req.stream {
-            report.push_unsupported(Feature::Streaming);
             report.push_warning(
-                "gemini streaming requires the streamGenerateContent endpoint; treated as non-streaming"
-                    .to_string(),
+                "gemini streaming is served via the streamGenerateContent SSE endpoint".to_string(),
             );
         }
         report_unsupported_semantics(&mut report, req, "gemini");
@@ -1014,6 +1042,40 @@ mod tests {
     // --- OpenAI chat (anchor) ---
 
     #[test]
+    fn openai_chat_maps_string_reasoning_to_reasoning_effort() {
+        let mut req = user_req();
+        req.reasoning = Some(serde_json::json!("high"));
+        let encoded = OpenAiChatCodec.encode_request(&req).expect("encode");
+        assert!(encoded.report.is_clean());
+        assert_eq!(encoded.payload["reasoning_effort"], "high");
+        assert!(encoded.payload.get("reasoning").is_none());
+
+        // Aliased `reasoning_effort` input round-trips to the same wire field.
+        let parsed: ChatRequest = serde_json::from_value(serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "low"
+        }))
+        .expect("parse");
+        let encoded = OpenAiCompatibleCodec
+            .encode_request(&parsed)
+            .expect("encode");
+        assert_eq!(encoded.payload["reasoning_effort"], "low");
+        assert!(encoded.payload.get("reasoning").is_none());
+        assert_eq!(encoded.protocol, ProtocolId::openai_compatible());
+    }
+
+    #[test]
+    fn openai_chat_omits_unusable_reasoning_shape_with_report() {
+        let mut req = user_req();
+        req.reasoning = Some(serde_json::json!(42));
+        let encoded = OpenAiChatCodec.encode_request(&req).expect("encode");
+        assert!(encoded.payload.get("reasoning").is_none());
+        assert!(encoded.payload.get("reasoning_effort").is_none());
+        assert!(encoded.report.unsupported.contains(&Feature::Reasoning));
+    }
+
+    #[test]
     fn openai_chat_codec_encodes_request_faithfully() {
         let mut req = user_req();
         req.tools = vec![tool_def("f")];
@@ -1214,7 +1276,7 @@ mod tests {
         req.extra.insert("custom".to_string(), serde_json::json!(1));
 
         let encoded = GeminiCodec.encode_request(&req).expect("encode");
-        assert!(encoded.report.unsupported.contains(&Feature::Streaming));
+        assert!(!encoded.report.unsupported.contains(&Feature::Streaming));
         assert!(encoded.report.unsupported.contains(&Feature::Reasoning));
         assert!(encoded
             .report
