@@ -32,6 +32,8 @@ use umr_secrets::{redact, resolve_secret, InMemorySecretStore};
 
 mod usage;
 pub use usage::UsageCommand;
+mod memory;
+pub use memory::MemoryCommand;
 
 /// One registry. Every provider. Every model. Every setting. Every agent.
 #[derive(Debug, Parser)]
@@ -139,6 +141,11 @@ pub enum Command {
         cmd: UsageCommand,
     },
     /// Run the optional OpenAI-compatible inference gateway (read-only; never writes the registry).
+    /// ArcadeDB Stage 1 integration commands (status, migrate, import, query).
+    Memory {
+        #[command(subcommand)]
+        cmd: MemoryCommand,
+    },
     Serve {
         /// Bind host. Loopback by default; non-loopback requires --allow-remote.
         #[arg(long, default_value = "127.0.0.1")]
@@ -777,6 +784,7 @@ fn run_command(command: Command, path: &Path, json: bool) -> UmrResult<i32> {
         },
         Command::Secret { cmd } => cmd_secret(path, cmd).map(|_| 0),
         Command::Usage { usage_db, cmd } => usage::run_usage(cmd, path, json, usage_db.as_deref()),
+        Command::Memory { cmd } => memory::run_memory(cmd, path, json),
         Command::Serve {
             host,
             port,

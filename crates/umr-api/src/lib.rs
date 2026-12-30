@@ -70,6 +70,7 @@ use umr_providers::{
 };
 
 pub mod assets;
+mod memory_routes;
 pub mod usage_routes;
 pub use umr_storage::usage_sink_bridge;
 
@@ -641,6 +642,18 @@ impl Api {
             "/api/v1/discovery/local/apply" => {
                 require_method(method, "POST")?;
                 self.apply_discovery_local(req)
+            }
+            "/api/v1/arcadedb/status" => {
+                require_method(method, "GET")?;
+                self.arcadedb_status()
+            }
+            "/api/v1/memory/import" => {
+                require_method(method, "POST")?;
+                self.memory_import(req)
+            }
+            "/api/v1/memory/query" => {
+                require_method(method, "POST")?;
+                self.memory_query(req)
             }
             "/api/v1/gateway/status" => {
                 require_method(method, "GET")?;
@@ -7377,6 +7390,66 @@ mod tests {
             .to_string();
         assert!(msg.contains("background service"), "{msg}");
         assert_eq!(gateway_status(&api)["running"], true);
+    }
+
+    #[test]
+    fn arcadedb_status_and_memory_routes_validate_and_report_disabled() {
+        let (_dir, api) = setup("memory-routes");
+        let resp = get(&api, "/api/v1/arcadedb/status");
+        assert_eq!(resp.status, 200);
+        let v = body_json(&resp);
+        assert_eq!(v["state"], "disabled");
+        assert_eq!(v["database"], "umr_experience");
+
+        // Import requires confirmation and an explicit path.
+        let resp = post(
+            &api,
+            "/api/v1/memory/import",
+            json!({"path": "/tmp/trajectories.jsonl"}),
+        );
+        assert_eq!(resp.status, 400);
+        assert_eq!(body_json(&resp)["error"]["type"], "confirmation_required");
+        let resp = post(&api, "/api/v1/memory/import", json!({"confirm": true}));
+        assert_eq!(resp.status, 400);
+        let msg = body_json(&resp)["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(msg.contains("path") || msg.contains("paths"), "{msg}");
+        // Log-like inputs require confirm_unredacted before the disabled check.
+        let resp = post(
+            &api,
+            "/api/v1/memory/import",
+            json!({"path": "/tmp/.pi/agent/sessions/proj/s1.jsonl", "confirm": true}),
+        );
+        assert_eq!(resp.status, 400);
+        let msg = body_json(&resp)["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(msg.contains("unredacted"), "{msg}");
+
+        // Enabled=false yields 409 for valid import/query bodies.
+        let resp = post(
+            &api,
+            "/api/v1/memory/import",
+            json!({"path": "/tmp/trajectories.jsonl", "confirm": true}),
+        );
+        assert_eq!(resp.status, 409);
+        assert_eq!(body_json(&resp)["error"]["type"], "arcadedb_disabled");
+
+        let resp = post(&api, "/api/v1/memory/query", json!({}));
+        assert_eq!(resp.status, 400);
+        let resp = post(&api, "/api/v1/memory/query", json!({"query": "hello"}));
+        assert_eq!(resp.status, 409);
+        assert_eq!(body_json(&resp)["error"]["type"], "arcadedb_disabled");
+
+        let resp = post(
+            &api,
+            "/api/v1/memory/query",
+            json!({"query": "hi", "limit": 0}),
+        );
+        assert_eq!(resp.status, 400);
     }
 
     #[test]

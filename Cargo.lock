@@ -1916,6 +1916,7 @@ dependencies = [
  "umr-config",
  "umr-core",
  "umr-gateway",
+ "umr-memory",
  "umr-providers",
  "umr-secrets",
  "umr-storage",
@@ -1932,6 +1933,7 @@ dependencies = [
  "umr-config",
  "umr-core",
  "umr-gateway",
+ "umr-memory",
  "umr-models",
  "umr-providers",
  "umr-secrets",
@@ -1972,6 +1974,18 @@ dependencies = [
  "thiserror 1.0.69",
  "umr-core",
  "umr-providers",
+ "umr-secrets",
+]
+
+[[package]]
+name = "umr-memory"
+version = "0.1.0"
+dependencies = [
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "umr-core",
  "umr-secrets",
 ]
 

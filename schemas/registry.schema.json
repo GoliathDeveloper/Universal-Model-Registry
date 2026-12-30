@@ -35,6 +35,86 @@
       },
       "type": "object"
     },
+    "ArcadedbSettings": {
+      "additionalProperties": false,
+      "description": "Optional ArcadeDB Stage 1 integration settings (`settings.arcadedb`).",
+      "properties": {
+        "base_url": {
+          "default": "http://127.0.0.1:2480",
+          "description": "Loopback-only ArcadeDB HTTP base URL.",
+          "type": "string"
+        },
+        "database": {
+          "default": "umr_experience",
+          "description": "Database name (allow-listed; reserved eval databases rejected).",
+          "type": "string"
+        },
+        "enabled": {
+          "default": false,
+          "description": "Master switch (disabled by default: zero network calls when false).",
+          "type": "boolean"
+        },
+        "max_connections": {
+          "default": 4,
+          "description": "Blocking HTTP client connection pool size.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "password_ref": {
+          "default": "keychain:umr/arcadedb",
+          "description": "Secret reference for the HTTP Basic auth password (keychain/env only).",
+          "type": "string"
+        },
+        "timeouts": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ArcadedbTimeouts"
+            }
+          ],
+          "default": {
+            "batch_ms": 30000,
+            "health_ms": 2000,
+            "query_ms": 250
+          },
+          "description": "Per-operation timeouts."
+        },
+        "username": {
+          "default": "root",
+          "description": "HTTP Basic auth username.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ArcadedbTimeouts": {
+      "additionalProperties": false,
+      "description": "Per-operation HTTP timeouts for the optional ArcadeDB Stage 1 integration.",
+      "properties": {
+        "batch_ms": {
+          "default": 30000,
+          "description": "Import/migration batch timeout in milliseconds (`10000..=120000`).",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "health_ms": {
+          "default": 2000,
+          "description": "Health/status/connect timeout in milliseconds (`500..=5000`).",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "query_ms": {
+          "default": 250,
+          "description": "Stage 1b query timeout in milliseconds (`100..=1000`), the fail-open budget.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "Authentication": {
       "allOf": [
         {
@@ -717,6 +797,14 @@
     "RegistrySettings": {
       "description": "Top-level runtime settings for the registry.",
       "properties": {
+        "arcadedb": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ArcadedbSettings"
+            }
+          ],
+          "description": "Optional ArcadeDB Stage 1 integration settings (disabled by default)."
+        },
         "auto_sync": {
           "default": false,
           "description": "Whether changes are synchronised to agents automatically.",

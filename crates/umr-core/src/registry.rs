@@ -5,6 +5,7 @@ use crate::deployment::Deployment;
 use crate::model::Model;
 use crate::profile::Profile;
 use crate::provider::Provider;
+use crate::secret::{parse_secret_ref, SecretRef, SecretStore};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -88,6 +89,217 @@ impl UsageSettings {
     }
 }
 
+/// Allowed `settings.arcadedb.database` names for Stage 1 (explicit allow-list).
+pub const ALLOWED_ARCADEDB_DATABASES: [&str; 1] = ["umr_experience"];
+
+/// Reserved database names that must never be used by UMR's ArcadeDB client.
+pub const RESERVED_ARCADEDB_DATABASES: [&str; 1] = ["frontier_memory"];
+
+/// Per-operation HTTP timeouts for the optional ArcadeDB Stage 1 integration.
+#[derive(Debug, Clone, PartialEq, Eq, schemars::JsonSchema, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ArcadedbTimeouts {
+    /// Health/status/connect timeout in milliseconds (`500..=5000`).
+    pub health_ms: u32,
+    /// Stage 1b query timeout in milliseconds (`100..=1000`), the fail-open budget.
+    pub query_ms: u32,
+    /// Import/migration batch timeout in milliseconds (`10000..=120000`).
+    pub batch_ms: u32,
+}
+
+impl Default for ArcadedbTimeouts {
+    fn default() -> Self {
+        Self {
+            health_ms: 2000,
+            query_ms: 250,
+            batch_ms: 30000,
+        }
+    }
+}
+
+impl ArcadedbTimeouts {
+    /// Validate timeout ranges; returns human-readable problems.
+    pub fn validate(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        if !(500..=5000).contains(&self.health_ms) {
+            problems.push("timeouts.health_ms must be between 500 and 5000".to_string());
+        }
+        if !(100..=1000).contains(&self.query_ms) {
+            problems.push("timeouts.query_ms must be between 100 and 1000".to_string());
+        }
+        if !(10000..=120000).contains(&self.batch_ms) {
+            problems.push("timeouts.batch_ms must be between 10000 and 120000".to_string());
+        }
+        problems
+    }
+}
+
+/// Optional ArcadeDB Stage 1 integration settings (`settings.arcadedb`).
+#[derive(Debug, Clone, PartialEq, Eq, schemars::JsonSchema, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ArcadedbSettings {
+    /// Master switch (disabled by default: zero network calls when false).
+    pub enabled: bool,
+    /// Loopback-only ArcadeDB HTTP base URL.
+    pub base_url: String,
+    /// Database name (allow-listed; reserved eval databases rejected).
+    pub database: String,
+    /// HTTP Basic auth username.
+    pub username: String,
+    /// Secret reference for the HTTP Basic auth password (keychain/env only).
+    #[schemars(schema_with = "arcadedb_secret_ref_schema")]
+    pub password_ref: SecretRef,
+    /// Per-operation timeouts.
+    pub timeouts: ArcadedbTimeouts,
+    /// Blocking HTTP client connection pool size.
+    pub max_connections: u32,
+}
+
+fn arcadedb_secret_ref_schema(
+    generator: &mut schemars::gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    <String as schemars::JsonSchema>::json_schema(generator)
+}
+
+impl Default for ArcadedbSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: "http://127.0.0.1:2480".to_string(),
+            database: "umr_experience".to_string(),
+            username: "root".to_string(),
+            password_ref: SecretRef::keychain("arcadedb"),
+            timeouts: ArcadedbTimeouts::default(),
+            max_connections: 4,
+        }
+    }
+}
+
+impl ArcadedbSettings {
+    /// `true` when every field equals its default (omit block when serialising).
+    pub fn is_default(&self) -> bool {
+        *self == ArcadedbSettings::default()
+    }
+
+    /// Validate settings; returns human-readable problems (empty = valid).
+    pub fn validate(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        if let Err(err) = validate_loopback_base_url(&self.base_url) {
+            problems.push(err);
+        }
+        if let Err(err) = validate_arcadedb_database(&self.database) {
+            problems.push(err);
+        }
+        if self.username.trim().is_empty() {
+            problems.push("username must not be empty".to_string());
+        }
+        if self.password_ref.store == SecretStore::ExternalHelper {
+            problems.push(
+                "password_ref must use keychain: or environment: (external_helper unsupported)"
+                    .to_string(),
+            );
+        }
+        if self.password_ref.key.trim().is_empty() {
+            problems.push("password_ref key must not be empty".to_string());
+        }
+        if parse_secret_ref(&self.password_ref.to_ref_string()).is_none() {
+            problems.push("password_ref must be a valid SecretRef".to_string());
+        }
+        problems.extend(self.timeouts.validate());
+        if !(1..=16).contains(&self.max_connections) {
+            problems.push("max_connections must be between 1 and 16".to_string());
+        }
+        problems
+    }
+}
+
+/// Validate and normalise a loopback-only ArcadeDB base URL.
+///
+/// Accepts only `http://` or `https://`, host `127.0.0.1`, `localhost` or
+/// `[::1]`, an optional port, and an empty or `/` path. Rejects userinfo,
+/// query strings, fragments and any non-root path.
+pub fn validate_loopback_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("base_url must not be empty".to_string());
+    }
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .ok_or_else(|| "base_url must start with http:// or https://".to_string())?;
+    if rest.contains('@') {
+        return Err("base_url must not contain userinfo".to_string());
+    }
+    if rest.contains('?') || rest.contains('#') {
+        return Err("base_url must not contain query strings or fragments".to_string());
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if !path.is_empty() && path != "/" {
+        return Err("base_url must not contain a path (only optional trailing /)".to_string());
+    }
+    if authority.is_empty() {
+        return Err("base_url host must not be empty".to_string());
+    }
+    let (host, port) = if let Some(suffix) = authority.strip_prefix("[::1]") {
+        if suffix.is_empty() {
+            ("[::1]", None)
+        } else if let Some(port) = suffix.strip_prefix(':') {
+            ("[::1]", Some(port))
+        } else {
+            return Err("base_url host must be 127.0.0.1, localhost or [::1]".to_string());
+        }
+    } else if authority.contains('[') || authority.contains(']') {
+        return Err("base_url host must be 127.0.0.1, localhost or [::1]".to_string());
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.is_empty() || port.is_empty() {
+            return Err("base_url port must be 1..=65535".to_string());
+        }
+        (host, Some(port))
+    } else {
+        (authority, None)
+    };
+    let valid_host =
+        host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || host == "[::1]";
+    if !valid_host {
+        return Err("base_url host must be loopback (127.0.0.1, localhost or [::1])".to_string());
+    }
+    if let Some(port) = port {
+        if port.parse::<u16>().map(|p| p == 0).unwrap_or(true) {
+            return Err("base_url port must be 1..=65535".to_string());
+        }
+    }
+    Ok(trimmed.trim_end_matches('/').to_string())
+}
+
+/// Validate a Stage 1 ArcadeDB database name against the allow-list.
+pub fn validate_arcadedb_database(db: &str) -> Result<(), String> {
+    if db.is_empty() || db.len() > 64 {
+        return Err("database must be 1..=64 characters".to_string());
+    }
+    let mut chars = db.chars();
+    let first = chars.next().unwrap_or('_');
+    if !(first.is_ascii_alphabetic() || first == '_')
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err("database must match ^[A-Za-z_][A-Za-z0-9_]{0,63}$".to_string());
+    }
+    if RESERVED_ARCADEDB_DATABASES.contains(&db) {
+        return Err(format!(
+            "database '{db}' is reserved and may not be used by UMR"
+        ));
+    }
+    if !ALLOWED_ARCADEDB_DATABASES.contains(&db) {
+        return Err(format!(
+            "database '{db}' is not allow-listed for UMR (allowed: {})",
+            ALLOWED_ARCADEDB_DATABASES.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 /// Allowed values for [`RegistrySettings::log_level`].
 pub const LOG_LEVELS: [&str; 5] = ["error", "warn", "info", "debug", "trace"];
 
@@ -130,6 +342,9 @@ pub struct RegistrySettings {
     /// Usage-telemetry retention/ingest settings.
     #[serde(default, skip_serializing_if = "UsageSettings::is_default")]
     pub usage: UsageSettings,
+    /// Optional ArcadeDB Stage 1 integration settings (disabled by default).
+    #[serde(default, skip_serializing_if = "ArcadedbSettings::is_default")]
+    pub arcadedb: ArcadedbSettings,
 }
 
 fn default_true() -> bool {
@@ -182,6 +397,7 @@ impl Default for RegistrySettings {
             save_logs_to_disk: false,
             record_usage_history: true,
             usage: UsageSettings::default(),
+            arcadedb: ArcadedbSettings::default(),
         }
     }
 }
@@ -303,6 +519,11 @@ impl Registry {
                     ));
                 }
             }
+        }
+
+        // Optional ArcadeDB Stage 1 settings: validate URL/DB/timeouts/secret ref.
+        for msg in self.settings.arcadedb.validate() {
+            problems.push(format!("settings.arcadedb: {msg}"));
         }
 
         // A configured default_profile must exist.
@@ -443,6 +664,60 @@ mod tests {
         assert!(value["usage"]["snapshot_retention_days"].is_null());
         let back: RegistrySettings = serde_json::from_value(value).unwrap();
         assert_eq!(back, settings);
+    }
+
+    #[test]
+    fn arcadedb_settings_default_omits_block_and_validates() {
+        let settings = RegistrySettings::default();
+        assert!(!settings.arcadedb.enabled);
+        assert!(settings.arcadedb.validate().is_empty());
+        assert_eq!(settings.arcadedb.database, "umr_experience");
+        assert_eq!(settings.arcadedb.timeouts.query_ms, 250);
+        let value = serde_json::to_value(&settings).unwrap();
+        assert!(value.get("arcadedb").is_none());
+    }
+
+    #[test]
+    fn arcadedb_settings_validation_rules() {
+        let mut s = ArcadedbSettings {
+            enabled: true,
+            ..ArcadedbSettings::default()
+        };
+        assert!(s.validate().is_empty());
+
+        s.base_url = "http://192.168.1.10:2480".to_string();
+        assert!(s.validate().iter().any(|p| p.contains("loopback")));
+        s.base_url = "http://127.0.0.1:2480/path".to_string();
+        assert!(s.validate().iter().any(|p| p.contains("path")));
+        s.base_url = "http://user:pass@127.0.0.1:2480".to_string();
+        assert!(s.validate().iter().any(|p| p.contains("userinfo")));
+        s.base_url = "http://[::1]:2480/".to_string();
+        assert!(s.validate().is_empty());
+
+        s.database = "frontier_memory".to_string();
+        assert!(s.validate().iter().any(|p| p.contains("reserved")));
+        s.database = "other_db".to_string();
+        assert!(s.validate().iter().any(|p| p.contains("allow-listed")));
+        s.database = "umr_experience".to_string();
+
+        s.password_ref = SecretRef::new(SecretStore::ExternalHelper, "x");
+        assert!(s.validate().iter().any(|p| p.contains("external_helper")));
+        s.password_ref = SecretRef::keychain("arcadedb");
+
+        s.timeouts.query_ms = 5;
+        assert!(s.validate().iter().any(|p| p.contains("query_ms")));
+        s.timeouts = ArcadedbTimeouts::default();
+        s.max_connections = 0;
+        assert!(s.validate().iter().any(|p| p.contains("max_connections")));
+    }
+
+    #[test]
+    fn arcadedb_settings_unknown_fields_rejected() {
+        let err = serde_json::from_value::<ArcadedbSettings>(serde_json::json!({
+            "enabled": true,
+            "password": "secret"
+        }));
+        assert!(err.is_err());
     }
 
     #[test]

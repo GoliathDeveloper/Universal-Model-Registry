@@ -24,6 +24,7 @@ umr-adapters = { path = "../umr-adapters", version = "0.1.0" }
 umr-core = { path = "../umr-core", version = "0.1.0" }
 umr-config = { path = "../umr-config", version = "0.1.0" }
 umr-gateway = { path = "../umr-gateway", version = "0.1.0" }
+umr-memory = { path = "../umr-memory", version = "0.1.0" }
 umr-models = { path = "../umr-models", version = "0.1.0" }
 umr-providers = { path = "../umr-providers", version = "0.1.0" }
 umr-secrets = { path = "../umr-secrets", version = "0.1.0", features = ["keychain"] }

@@ -1,0 +1,15 @@
+[package]
+name = "umr-memory"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Stage 1 ArcadeDB HTTP integration (status, migration, import, query) for UMR."
+
+[dependencies]
+umr-core = { path = "../umr-core", version = "0.1.0" }
+umr-secrets = { path = "../umr-secrets", version = "0.1.0" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
