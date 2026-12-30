@@ -264,6 +264,42 @@ mod tests {
     }
 
     #[test]
+    fn schema_validates_arcadedb_settings_and_rejects_literal_password() {
+        let valid = serde_json::json!({
+            "version": 1,
+            "settings": {
+                "arcadedb": {
+                    "enabled": true,
+                    "base_url": "http://127.0.0.1:2480",
+                    "database": "umr_experience",
+                    "username": "root",
+                    "password_ref": "keychain:umr/arcadedb",
+                    "timeouts": {"health_ms": 2000, "query_ms": 250, "batch_ms": 30000},
+                    "max_connections": 4
+                }
+            }
+        });
+        assert!(
+            validate_schema(&valid).is_empty(),
+            "valid arcadedb block rejected: {:?}",
+            validate_schema(&valid)
+        );
+        let literal_password = serde_json::json!({
+            "version": 1,
+            "settings": {
+                "arcadedb": {
+                    "enabled": true,
+                    "password": "secret"
+                }
+            }
+        });
+        assert!(
+            !validate_schema(&literal_password).is_empty(),
+            "literal password field must be rejected by schema"
+        );
+    }
+
+    #[test]
     fn schema_rejects_bad_shape() {
         // `version` must be an integer; a string here is a shape violation.
         let bad = serde_json::json!({ "version": "one", "providers": {} });

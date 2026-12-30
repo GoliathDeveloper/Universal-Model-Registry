@@ -137,7 +137,9 @@ fn map_memory_error(err: MemoryError) -> ApiError {
             ApiError::bad_request(err.to_string())
         }
         MemoryError::Secret(_) => ApiError::internal(err.to_string()),
-        MemoryError::DatabaseMissing(_) => ApiError::conflict(err.to_string()),
+        MemoryError::DatabaseMissing(db) => ApiError::conflict(format!(
+            "ArcadeDB database '{db}' does not exist; run `umr memory migrate --create-db --yes` first"
+        )),
         MemoryError::AuthFailed => ApiError::new(
             502,
             "arcadedb_auth_failed",

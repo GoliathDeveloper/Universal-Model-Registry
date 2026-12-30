@@ -7,7 +7,9 @@ use clap::Subcommand;
 use umr_core::error::{Error, Result as UmrResult};
 use umr_core::registry::Registry;
 use umr_memory::ImportOptions;
-use umr_memory::{check_status, import_paths, looks_unredacted_log, migrate, query_memory};
+use umr_memory::{
+    check_status, import_paths, looks_unredacted_log, migrate, query_memory, MemoryError,
+};
 use umr_secrets::SecretStoreBackend;
 
 use super::{emit_json, load_or_new, prompt_confirm};
@@ -57,6 +59,15 @@ fn secret_backend() -> Arc<dyn SecretStoreBackend> {
     #[cfg(not(feature = "keychain"))]
     {
         Arc::new(umr_secrets::InMemorySecretStore::new())
+    }
+}
+
+fn map_memory_error(err: MemoryError) -> Error {
+    match err {
+        MemoryError::DatabaseMissing(db) => Error::operational(format!(
+            "ArcadeDB database '{db}' does not exist; run `umr memory migrate --create-db --yes` first"
+        )),
+        other => Error::operational(other.to_string()),
     }
 }
 
@@ -127,7 +138,7 @@ fn cmd_migrate(registry: &Registry, create_db: bool, yes: bool, json: bool) -> U
     }
     let secrets = secret_backend();
     let report = migrate(&registry.settings.arcadedb, secrets.as_ref(), create_db)
-        .map_err(|e| Error::operational(e.to_string()))?;
+        .map_err(map_memory_error)?;
     if json {
         let value = serde_json::to_value(&report)
             .map_err(|e| Error::operational(format!("failed to serialize report: {e}")))?;
@@ -200,7 +211,7 @@ fn cmd_import(
             auto_migrate: !no_migrate,
         },
     )
-    .map_err(|e| Error::operational(e.to_string()))?;
+    .map_err(map_memory_error)?;
     let code = if report.failed > 0 { 1 } else { 0 };
     if json {
         let value = serde_json::to_value(&report)
@@ -234,7 +245,7 @@ fn cmd_query(registry: &Registry, query: &str, limit: usize, json: bool) -> UmrR
     }
     let secrets = secret_backend();
     let response = query_memory(&registry.settings.arcadedb, secrets.as_ref(), query, limit)
-        .map_err(|e| Error::operational(e.to_string()))?;
+        .map_err(map_memory_error)?;
     let code = if response.timed_out { 124 } else { 0 };
     if json {
         let value = serde_json::to_value(&response)

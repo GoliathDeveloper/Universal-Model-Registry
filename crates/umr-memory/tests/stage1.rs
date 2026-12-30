@@ -26,6 +26,7 @@ struct FakeState {
     fulltext_traj_rows: Vec<Value>,
     traversal_rows: Vec<Value>,
     queried_sql: Vec<String>,
+    fail_once_contains: Option<String>,
     next_rid: u64,
 }
 
@@ -238,6 +239,12 @@ fn handle_request(
     let sql = body.get("command").and_then(Value::as_str).unwrap_or("");
     let params = params_of(&body);
     guard.queried_sql.push(sql.to_string());
+    if let Some(needle) = guard.fail_once_contains.clone() {
+        if sql.contains(&needle) {
+            guard.fail_once_contains = None;
+            return err(500, "injected transient failure");
+        }
+    }
     let is_query = path.contains("/query/");
     let _ = is_query;
     if sql.starts_with("CREATE ")
@@ -721,6 +728,51 @@ fn import_is_idempotent_updates_on_change_and_query_returns_components() {
     assert!(timeout.results.is_empty());
 
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn import_rerun_repairs_partial_record_after_failed_step_write() {
+    let fake = FakeArcadeDb::start();
+    let store = store();
+    let settings = fake.settings();
+    migrate(&settings, &store, true).expect("migrate");
+    let input = r#"{"agent":"pi","project":"demo","session_id":"repair-s1","task_id":"repair-t1","source_id":"AgentTrove","outcome":"PASS","recorded_at":"2026-12-30T10:00:00Z","steps":[{"idx":0,"role":"user","text_snippet":"one"},{"idx":1,"role":"assistant","text_snippet":"two"}]}"#;
+    let (_dir, file) = temp_file("repair.jsonl", &format!("{input}\n"));
+    {
+        let mut state = fake.state.lock().unwrap();
+        state.fail_once_contains = Some("INSERT INTO Step SET".to_string());
+    }
+    let first = import_paths(
+        &settings,
+        &store,
+        std::slice::from_ref(&file),
+        ImportOptions::default(),
+    )
+    .expect("first import");
+    assert_eq!(first.failed, 1);
+    assert_eq!(first.inserted, 0);
+    {
+        let state = fake.state.lock().unwrap();
+        assert_eq!(state.trajectories.len(), 1);
+        assert_eq!(state.steps.len(), 0);
+    }
+    let second =
+        import_paths(&settings, &store, &[file], ImportOptions::default()).expect("repair import");
+    assert_eq!(second.failed, 0);
+    assert_eq!(second.skipped, 1);
+    {
+        let state = fake.state.lock().unwrap();
+        assert_eq!(state.trajectories.len(), 1);
+        assert_eq!(state.steps.len(), 2);
+        assert!(
+            state
+                .queried_sql
+                .iter()
+                .filter(|sql| sql.contains("CREATE EDGE ran") && sql.contains("IF NOT EXISTS"))
+                .count()
+                >= 2
+        );
+    }
 }
 
 #[test]
