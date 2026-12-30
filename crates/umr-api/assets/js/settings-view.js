@@ -33,7 +33,8 @@ async function showSettings() {
     api("/api/v1/profiles"),
     orFetchStatus(),
     api("/api/v1/remote-keys"),
-    api("/api/v1/deployments")
+    api("/api/v1/deployments"),
+    api("/api/v1/arcadedb/status")
   ]);
   if (appState.tab !== "settings") return;
 
@@ -109,6 +110,15 @@ async function showSettings() {
   const depRes = results[7];
   if (depRes && depRes.status === "fulfilled") {
     settingsState.deployments = (depRes.value && depRes.value.deployments) || [];
+  }
+
+  const arcadeRes = results[8];
+  if (arcadeRes && arcadeRes.status === "fulfilled") {
+    settingsState.arcadedb = arcadeRes.value || {};
+    settingsState.arcadedbError = null;
+  } else if (arcadeRes) {
+    settingsState.arcadedb = settingsState.arcadedb || null;
+    settingsState.arcadedbError = arcadeRes.reason;
   }
 
   settingsState.paneNotice = null;

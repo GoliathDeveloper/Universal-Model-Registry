@@ -182,6 +182,48 @@ fn run_query(
     if hits.is_empty() {
         return Ok(Vec::new());
     }
+    // Stage 1b graph expansion: ≤2 hops over same_task_family/similar_failure
+    // from the top direct trajectory hits (server-side traversal query).
+    let mut expanded_roots: Vec<String> = hits
+        .iter()
+        .filter(|h| h.kind == "trajectory" && crate::util::is_valid_rid(&h.id))
+        .filter(|h| h.raw_bm25 > 0.0)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|h| h.id.clone())
+        .collect();
+    expanded_roots.sort();
+    expanded_roots.truncate(3);
+    let existing_ids: BTreeSet<String> = hits.iter().map(|h| h.id.clone()).collect();
+    let mut expanded_ids: BTreeSet<String> = BTreeSet::new();
+    for root_rid in &expanded_roots {
+        let traverse_sql = format!(
+            "SELECT @rid AS rid, agent, project, session_id, task_id, instruction_snippet, \
+             outcome, source_id, recorded_at FROM (TRAVERSE both('same_task_family'), \
+             both('similar_failure') FROM {root_rid} MAXDEPTH 2) WHERE @type = 'Trajectory'"
+        );
+        match client.query(&traverse_sql, None, client.query_ms()) {
+            Ok(value) => {
+                for row in result_rows(&value) {
+                    let Some(id) = row_rid(&row) else { continue };
+                    if existing_ids.contains(&id) || !expanded_ids.insert(id) {
+                        continue;
+                    }
+                    if let Some(mut hit) = parse_hit("trajectory", &row, row_rid(&row), None) {
+                        // Graph-expanded neighbors have no direct BM25 match score.
+                        hit.raw_bm25 = 0.0;
+                        hits.push(hit);
+                    }
+                }
+            }
+            Err(MemoryError::Timeout(_)) => {
+                return Err(MemoryError::Timeout(
+                    "graph expansion timed out".to_string(),
+                ))
+            }
+            Err(_) => {}
+        }
+    }
     let max_bm25 = hits
         .iter()
         .map(|h| h.raw_bm25)

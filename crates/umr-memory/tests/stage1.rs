@@ -24,6 +24,8 @@ struct FakeState {
     meta: Option<Value>,
     fulltext_step_rows: Vec<Value>,
     fulltext_traj_rows: Vec<Value>,
+    traversal_rows: Vec<Value>,
+    queried_sql: Vec<String>,
     next_rid: u64,
 }
 
@@ -235,6 +237,7 @@ fn handle_request(
     }
     let sql = body.get("command").and_then(Value::as_str).unwrap_or("");
     let params = params_of(&body);
+    guard.queried_sql.push(sql.to_string());
     let is_query = path.contains("/query/");
     let _ = is_query;
     if sql.starts_with("CREATE ")
@@ -291,6 +294,9 @@ fn handle_request(
             _ => 0,
         };
         return ok(vec![json!({"n": count as u64})]);
+    }
+    if sql.contains("TRAVERSE both('same_task_family')") {
+        return ok(guard.traversal_rows.clone());
     }
     if sql.contains("FROM Step WHERE SEARCH_FIELDS") {
         return ok(guard.fulltext_step_rows.clone());
@@ -662,10 +668,32 @@ fn import_is_idempotent_updates_on_change_and_query_returns_components() {
             "recorded_at": "2026-12-30T10:00:00Z",
             "score": 2.0
         })];
+        state.traversal_rows = vec![json!({
+            "rid": "#10:3",
+            "agent": "pi",
+            "project": "demo",
+            "session_id": "s3",
+            "task_id": "t1",
+            "instruction_snippet": "related graph neighbor",
+            "outcome": "mixed",
+            "source_id": "AgentTrove",
+            "recorded_at": "2026-12-30T09:00:00Z"
+        })];
     }
     let response = query_memory(&settings, &store, "fix flaky", 10).expect("query");
     assert!(!response.timed_out);
-    assert_eq!(response.results.len(), 2);
+    assert_eq!(response.results.len(), 3);
+    assert!(
+        response.results.iter().any(|r| r.id == "#10:3"),
+        "graph expansion should include traversal neighbor"
+    );
+    {
+        let state = fake.state.lock().unwrap();
+        assert!(state
+            .queried_sql
+            .iter()
+            .any(|sql| sql.contains("MAXDEPTH 2") && sql.contains("TRAVERSE")));
+    }
     let top = &response.results[0];
     assert_eq!(top.kind, "step");
     assert_eq!(top.source_id.as_deref(), Some("AgentTrove"));

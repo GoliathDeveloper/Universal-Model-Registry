@@ -240,6 +240,42 @@ function renderGatewayPane() {
     )
   );
 
+  if (settingsState.arcadedbError) {
+    html += '<div class="notice notice-warn">ArcadeDB status unavailable: ' + errHtml(settingsState.arcadedbError) + "</div>";
+  }
+  const a = settingsState.arcadedb || null;
+  const aState = a && a.state ? String(a.state) : "unknown";
+  const aBadge = aState === "ok"
+    ? badge("OK", "ok")
+    : (aState === "disabled" ? badge("Disabled", "muted")
+      : badge(aState.replace(/_/g, " "), "warn"));
+  let arcadeRows =
+    settingsRow("ArcadeDB status", "Optional Stage 1 experience-graph backend (HTTP loopback API)",
+      aBadge + (aState === "disabled"
+        ? ' <span class="settings-row-value">enable in <code>settings.arcadedb</code></span>'
+        : "")) +
+    settingsRow("Database", "Configured database name",
+      '<span class="settings-row-value">' + (a && a.database ? "<code>" + esc(a.database) + "</code>" : '<span class="settings-value-empty">—</span>') + "</span>") +
+    settingsRow("Base URL", "Loopback ArcadeDB HTTP endpoint",
+      '<span class="settings-row-value">' + (a && a.base_url ? "<code>" + esc(a.base_url) + "</code>" : '<span class="settings-value-empty">—</span>') + "</span>");
+  if (a && a.server_version) {
+    arcadeRows += settingsRow("Server version", "Reported by ArcadeDB",
+      '<span class="settings-row-value">' + esc(a.server_version) + "</span>");
+  }
+  if (a && a.schema_version !== undefined && a.schema_version !== null) {
+    arcadeRows += settingsRow("Schema version", "Applied UMR memory schema version",
+      '<span class="settings-row-value">' + esc(String(a.schema_version)) + "</span>");
+  }
+  if (a && a.counts && typeof a.counts === "object") {
+    arcadeRows += settingsRow("Counts", "Trajectories / steps / sources",
+      '<span class="settings-row-value">' + esc(String(a.counts.trajectories ?? 0)) + " / " +
+      esc(String(a.counts.steps ?? 0)) + " / " + esc(String(a.counts.sources ?? 0)) + "</span>");
+  }
+  if (a && a.message) {
+    arcadeRows += settingsRow("Message", "Status detail", '<span class="settings-row-value">' + esc(a.message) + "</span>");
+  }
+  html += settingsSection("ArcadeDB memory backend", arcadeRows);
+
   html += settingsSection("Endpoint URLs",
     settingsCopyRow("OpenAI-compatible base", "Base URL for OpenAI-compatible clients (when gateway is running).", openaiBase) +
     settingsCopyRow("Models", "List models served by the gateway.", modelsUrl) +

@@ -13,7 +13,7 @@ use crate::client::ArcadedbClient;
 use crate::error::MemoryError;
 use crate::schema::{ensure_source, migrate};
 use crate::sha256::sha256_hex;
-use crate::util::{format_rfc3339, is_valid_rid, result_rows, row_rid, unix_now_secs};
+use crate::util::{is_valid_rid, result_rows, row_rid};
 
 /// Import options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,7 +176,7 @@ fn is_supported_input(path: &Path) -> bool {
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
             .as_deref(),
-        Some("jsonl") | Some("json") | Some("ndjson")
+        Some("jsonl") | Some("json") | Some("ndjson") | Some("csv")
     )
 }
 
@@ -195,6 +195,14 @@ fn parse_input_text(text: &str, path: &Path) -> ParseOutcome {
         out.warnings
             .push(format!("{}: empty input file", path.display()));
         return out;
+    }
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("csv"))
+        .unwrap_or(false)
+    {
+        return parse_csv_input(text, path);
     }
     let mut values: Vec<(Option<usize>, Value)> = Vec::new();
     if trimmed.starts_with('[') {
@@ -255,6 +263,107 @@ fn parse_input_text(text: &str, path: &Path) -> ParseOutcome {
     out
 }
 
+fn parse_csv_input(text: &str, path: &Path) -> ParseOutcome {
+    let mut out = ParseOutcome::default();
+    let rows = parse_csv_rows(text);
+    if rows.is_empty() {
+        out.warnings
+            .push(format!("{}: empty CSV input", path.display()));
+        return out;
+    }
+    let headers: Vec<String> = rows[0]
+        .iter()
+        .map(|h| h.trim().to_ascii_lowercase())
+        .collect();
+    for (row_idx, row) in rows.into_iter().enumerate().skip(1) {
+        if row.iter().all(|cell| cell.trim().is_empty()) {
+            continue;
+        }
+        let mut obj = serde_json::Map::new();
+        for (col, header) in headers.iter().enumerate() {
+            if header.is_empty() {
+                continue;
+            }
+            let value = row.get(col).cloned().unwrap_or_default();
+            if header == "steps" {
+                if value.trim().is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<Value>(&value) {
+                    Ok(steps) => {
+                        obj.insert("steps".to_string(), steps);
+                    }
+                    Err(err) => {
+                        out.failed += 1;
+                        out.errors.push(format!(
+                            "{}:{}: invalid JSON in 'steps' column: {err}",
+                            path.display(),
+                            row_idx + 1
+                        ));
+                    }
+                }
+            } else {
+                obj.insert(header.clone(), Value::String(value));
+            }
+        }
+        match normalize_trajectory(&Value::Object(obj)) {
+            Ok(record) => out.records.push(record),
+            Err(message) => {
+                out.failed += 1;
+                out.errors
+                    .push(format!("{}:{}: {message}", path.display(), row_idx + 1));
+            }
+        }
+    }
+    out
+}
+
+fn parse_csv_rows(text: &str) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '"' if field.is_empty() => in_quotes = true,
+            ',' => {
+                row.push(std::mem::take(&mut field));
+            }
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                row.push(std::mem::take(&mut field));
+                rows.push(std::mem::take(&mut row));
+            }
+            '\n' => {
+                row.push(std::mem::take(&mut field));
+                rows.push(std::mem::take(&mut row));
+            }
+            other => field.push(other),
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    rows
+}
+
 fn normalize_trajectory(value: &Value) -> Result<NormalizedTrajectory, String> {
     let obj = value
         .as_object()
@@ -290,7 +399,9 @@ fn normalize_trajectory(value: &Value) -> Result<NormalizedTrajectory, String> {
     let harness = optional("harness");
     let instruction_snippet = optional("instruction_snippet");
     let text_snippet = optional("text_snippet");
-    let recorded_at = optional("recorded_at").unwrap_or_else(|| format_rfc3339(unix_now_secs()));
+    // Missing timestamps stay empty (deterministic content hash / idempotency);
+    // recency scoring treats an empty timestamp as 0 decay.
+    let recorded_at = optional("recorded_at").unwrap_or_default();
     // Stage 1 ignores import-declared trust/license/allowed_use claims.
     let trust = "captured".to_string();
     let mut steps: Vec<NormalizedStep> = Vec::new();
@@ -571,7 +682,7 @@ mod tests {
         assert_eq!(record.step_count, 2);
         assert_eq!(record.steps[0].idx, 0);
         assert_eq!(record.steps[1].idx, 1);
-        assert_eq!(record.recorded_at.len(), 20);
+        assert!(record.recorded_at.is_empty());
     }
 
     #[test]
@@ -588,6 +699,25 @@ mod tests {
         }))
         .unwrap_err();
         assert!(err.contains("duplicate step idx"));
+    }
+
+    #[test]
+    fn parses_csv_with_quoted_fields_and_steps_json() {
+        let text = concat!(
+            "agent,project,session_id,task_id,source_id,outcome,instruction_snippet,steps\n",
+            r#"pi,demo,csv-s1,csv-t1,AgentTrove,pass,"fix, flaky","[{""idx"":0,""role"":""user"",""text_snippet"":""hi""}]""#,
+            "\n",
+            "pi,demo,csv-s2,csv-t2,AgentTrove,fail,broken,\n"
+        );
+        let parsed = parse_input_text(text, Path::new("traj.csv"));
+        assert_eq!(parsed.records.len(), 2, "{:?}", parsed.errors);
+        assert_eq!(parsed.failed, 0);
+        assert_eq!(
+            parsed.records[0].instruction_snippet.as_deref(),
+            Some("fix, flaky")
+        );
+        assert_eq!(parsed.records[0].steps.len(), 1);
+        assert_eq!(parsed.records[1].outcome, "failure");
     }
 
     #[test]

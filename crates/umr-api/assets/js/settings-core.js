@@ -13,6 +13,8 @@ const settingsState = {
   prefsUnavailable: false,
   gateway: null,
   gatewayError: null,
+  arcadedb: null,
+  arcadedbError: null,
   profiles: [],
   profilesError: null,
   openrouterStatus: null,
