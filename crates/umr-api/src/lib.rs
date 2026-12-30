@@ -85,6 +85,9 @@ static BACKUP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Default loopback port for an in-interface started gateway.
 const DEFAULT_GATEWAY_PORT: u16 = 8765;
 
+/// Pi provider extension source (UMR gateway discovery via `refreshModels`).
+const PI_EXTENSION_SOURCE: &str = include_str!("../../../extensions/pi/umr-gateway.ts");
+
 /// Well-known local inference-server base URLs (mirrors `umr-cli`'s list).
 const WELL_KNOWN_LOCAL_URLS: &[&str] = &[
     "http://127.0.0.1:8000", // oMLX
@@ -354,6 +357,13 @@ impl Api {
         // Dynamic agent routes: POST /api/v1/agents/{id}/inspect and
         // GET/PUT/DELETE /api/v1/agents/{id}.
         if let Some(rest) = path.strip_prefix("/api/v1/agents/") {
+            if rest == "pi/extension" {
+                return match method {
+                    "GET" => self.pi_extension_status(),
+                    "POST" => self.install_pi_extension(req),
+                    _ => Err(method_not_allowed("GET, POST")),
+                };
+            }
             if let Some(id) = rest.strip_suffix("/inspect") {
                 if !id.is_empty() && !id.contains('/') {
                     if method != "POST" {
@@ -941,6 +951,69 @@ impl Api {
     ///
     /// Backs up each config before writing; agents without a `umr-gateway`
     /// provider entry are reported as not configured and left untouched.
+    /// Path of the Pi provider extension installed by UMR.
+    fn pi_extension_path(&self) -> PathBuf {
+        self.home
+            .join(".pi")
+            .join("agent")
+            .join("extensions")
+            .join("umr-gateway.ts")
+    }
+
+    /// `GET /api/v1/agents/pi/extension` — install state of the Pi UMR-gateway
+    /// provider extension (read-only).
+    fn pi_extension_status(&self) -> Result<Value, ApiError> {
+        let path = self.pi_extension_path();
+        let installed = path.exists();
+        let up_to_date = fs::read_to_string(&path)
+            .map(|c| c == PI_EXTENSION_SOURCE)
+            .unwrap_or(false);
+        Ok(json!({
+            "agent": "pi",
+            "detected": detect_pi_in(&self.home).is_ok(),
+            "installed": installed,
+            "up_to_date": up_to_date,
+            "path": path.display().to_string(),
+        }))
+    }
+
+    /// `POST /api/v1/agents/pi/extension` — install or update the Pi provider
+    /// extension that registers the `umr-gateway` provider with dynamic model
+    /// discovery (`refreshModels` → `GET /v1/models`).
+    fn install_pi_extension(&self, req: &HttpRequest) -> Result<Value, ApiError> {
+        let body = parse_json_body(req)?;
+        require_confirm(&body)?;
+        let _guard = self.lock_write();
+        let path = self.pi_extension_path();
+        let existing = fs::read_to_string(&path).ok();
+        let updated = existing.as_deref() != Some(PI_EXTENSION_SOURCE);
+        if updated {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    ApiError::internal(format!("could not create Pi extension directory: {e}"))
+                })?;
+            }
+            let tmp = path.with_extension("ts.tmp");
+            fs::write(&tmp, PI_EXTENSION_SOURCE)
+                .map_err(|e| ApiError::internal(format!("could not write Pi extension: {e}")))?;
+            fs::rename(&tmp, &path).map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                ApiError::internal(format!("could not install Pi extension: {e}"))
+            })?;
+        }
+        self.record_run(
+            "agents_pi_extension",
+            json!({ "path": path.display().to_string(), "updated": updated }),
+        );
+        Ok(json!({
+            "agent": "pi",
+            "installed": true,
+            "updated": updated,
+            "detected": detect_pi_in(&self.home).is_ok(),
+            "path": path.display().to_string(),
+        }))
+    }
+
     fn refresh_agent_models(&self, req: &HttpRequest) -> Result<Value, ApiError> {
         let body = parse_json_body(req)?;
         require_confirm(&body)?;
@@ -948,24 +1021,56 @@ impl Api {
         let _guard = self.lock_write();
         let reg = self.load_or_new()?;
         let models = gateway_model_ids(&reg);
-        let gateway_base = reg.providers.get("umr-gateway").map(|p| p.base_url.clone());
 
         let mut agents = Vec::new();
         for agent in ["opencode", "pi"] {
+            if agent == "pi" {
+                // Pi discovers models through the installed provider extension
+                // (`refreshModels` → gateway `/v1/models`).
+                if detect_pi_in(&self.home).is_err() {
+                    agents.push(json!({ "agent": "pi", "detected": false, "updated": false }));
+                    continue;
+                }
+                let path = self.pi_extension_path();
+                let existing = fs::read_to_string(&path).ok();
+                let updated = existing.as_deref() != Some(PI_EXTENSION_SOURCE);
+                let write_result: Result<(), String> = if updated {
+                    (|| -> std::io::Result<()> {
+                        if let Some(parent) = path.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        let tmp = path.with_extension("ts.tmp");
+                        fs::write(&tmp, PI_EXTENSION_SOURCE)?;
+                        fs::rename(&tmp, &path)
+                    })()
+                    .map_err(|e| format!("could not install Pi extension: {e}"))
+                } else {
+                    Ok(())
+                };
+                match write_result {
+                    Ok(()) => agents.push(json!({
+                        "agent": "pi",
+                        "detected": true,
+                        "updated": true,
+                        "extension": true,
+                        "models": models.len(),
+                        "config_file": path.display().to_string(),
+                    })),
+                    Err(e) => agents.push(json!({
+                        "agent": "pi",
+                        "detected": true,
+                        "updated": false,
+                        "error": e,
+                        "config_file": path.display().to_string(),
+                    })),
+                }
+                continue;
+            }
             let Some(path) = self.default_config_path(agent) else {
                 agents.push(json!({ "agent": agent, "detected": false, "updated": false }));
                 continue;
             };
-            let outcome = match agent {
-                "opencode" => umr_adapters::refresh_opencode_models(&path, "umr-gateway"),
-                "pi" => umr_adapters::refresh_pi_models(
-                    &path,
-                    "umr-gateway",
-                    gateway_base.as_deref(),
-                    &models,
-                ),
-                _ => unreachable!("sync-capable agents listed above"),
-            };
+            let outcome = umr_adapters::refresh_opencode_models(&path, "umr-gateway");
             match outcome {
                 Ok(Some(backup)) => agents.push(json!({
                     "agent": agent,
@@ -4878,15 +4983,68 @@ mod tests {
         );
         assert_eq!(json["model"], "umr-gateway/old", "default model untouched");
 
-        let pv: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(pi_dir.join("models.json")).unwrap()).unwrap();
-        let pmodels = pv["providers"]["umr-gateway"]["models"].as_array().unwrap();
-        assert!(pmodels
-            .iter()
-            .any(|m| m["id"] == "z-ai/glm-5.3-flash:floor"));
+        let ext = pi_dir.join("extensions").join("umr-gateway.ts");
+        let ext_text = fs::read_to_string(&ext).expect("pi extension installed");
+        assert!(ext_text.contains("umr-gateway"));
+        assert!(ext_text.contains("refreshModels"));
 
         let resp = post(&api, "/api/v1/agents/refresh-models", json!({}));
         assert_eq!(resp.status, 400);
+    }
+
+    #[test]
+    fn pi_extension_status_and_install_endpoints() {
+        let (dir, api) = setup("pi-extension");
+        // not detected initially
+        let resp = get(&api, "/api/v1/agents/pi/extension");
+        assert_eq!(resp.status, 200);
+        let v = body_json(&resp);
+        assert_eq!(v["detected"], false);
+        assert_eq!(v["installed"], false);
+        assert_eq!(v["up_to_date"], false);
+
+        // make pi detectable
+        let pi_dir = dir.path.join(".pi").join("agent");
+        fs::create_dir_all(&pi_dir).unwrap();
+        fs::write(pi_dir.join("models.json"), r#"{"providers":{}}"#).unwrap();
+        let v = body_json(&get(&api, "/api/v1/agents/pi/extension"));
+        assert_eq!(v["detected"], true);
+        assert_eq!(v["installed"], false);
+
+        // confirm required
+        let resp = post(&api, "/api/v1/agents/pi/extension", json!({}));
+        assert_eq!(resp.status, 400);
+
+        let resp = post(
+            &api,
+            "/api/v1/agents/pi/extension",
+            json!({"confirm": true}),
+        );
+        assert_eq!(resp.status, 200, "body: {}", resp.body_string());
+        let v = body_json(&resp);
+        assert_eq!(v["installed"], true);
+        assert_eq!(v["updated"], true);
+
+        let v = body_json(&get(&api, "/api/v1/agents/pi/extension"));
+        assert_eq!(v["installed"], true);
+        assert_eq!(v["up_to_date"], true);
+
+        // idempotent second install: nothing rewritten
+        let v = body_json(&post(
+            &api,
+            "/api/v1/agents/pi/extension",
+            json!({"confirm": true}),
+        ));
+        assert_eq!(v["updated"], false);
+
+        // other methods rejected
+        let resp = api.handle(&HttpRequest {
+            method: "DELETE".into(),
+            path: "/api/v1/agents/pi/extension".into(),
+            headers: vec![],
+            body: vec![],
+        });
+        assert_eq!(resp.status, 405);
     }
 
     #[test]

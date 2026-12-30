@@ -267,15 +267,18 @@ async function addUmrGatewayProvider() {
       if (setDefault) {
         for (const t of selected) {
           try {
-            await api("/api/v1/agents/" + encodeURIComponent(t.id) + "/default-model", {
-              body: {
-                confirm: true,
-                provider: "umr-gateway",
-                model: defaultModel,
-                config_file: t.path,
-                models: modelOptions.map(function (o) { return o.value; })
-              }
-            });
+            const dmBody = {
+              confirm: true,
+              provider: "umr-gateway",
+              model: defaultModel,
+              config_file: t.path
+            };
+            // OpenCode uses gateway discovery; Pi's discovery comes from the
+            // provider extension — only write a static model list when neither applies.
+            if (t.id !== "pi") {
+              dmBody.models = modelOptions.map(function (o) { return o.value; });
+            }
+            await api("/api/v1/agents/" + encodeURIComponent(t.id) + "/default-model", { body: dmBody });
             defaultNotes.push(esc(t.id));
           } catch (err) {
             hadFailure = true;
@@ -283,9 +286,20 @@ async function addUmrGatewayProvider() {
           }
         }
       }
+      let piExtNote = "";
+      if (selected.some(function (t) { return t.id === "pi"; })) {
+        try {
+          const er = await api("/api/v1/agents/pi/extension", { body: { confirm: true } });
+          piExtNote = " · pi extension " + (er.updated ? "installed" : "up to date");
+        } catch (err) {
+          hadFailure = true;
+          piExtNote = " · pi extension failed — " + esc(err.message);
+        }
+      }
       const parts = [providerNote];
       if (syncNotes.length) parts.push("synced " + syncNotes.join("; "));
       if (defaultNotes.length) parts.push("default model umr-gateway/" + esc(defaultModel) + " set for " + defaultNotes.join(", "));
+      if (piExtNote) parts.push(piExtNote.trim());
       setNotice(hadFailure ? "warn" : "ok", parts.join(" · "));
       await showProviders();
     }

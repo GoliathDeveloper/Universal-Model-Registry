@@ -1,4 +1,4 @@
-import { api, badge, esc, list, loading, pageHeader, setHtml, showError, table } from "./core.js";
+import { api, badge, errHtml, esc, list, loading, pageHeader, setHtml, showError, table, toast, umrConfirm } from "./core.js";
 import { refreshAgentModels } from "./compatibility.js";
 
 
@@ -7,10 +7,12 @@ async function showDashboard() {
   try {
     const results = await Promise.all([
       api("/api/v1/summary"),
-      api("/api/v1/sync/history")
+      api("/api/v1/sync/history"),
+      api("/api/v1/agents/pi/extension").catch(function () { return null; })
     ]);
     const s = results[0];
     const history = results[1];
+    const piExt = results[2];
     const stats = [
       ["Providers", s.providers],
       ["Models", s.models],
@@ -52,9 +54,34 @@ async function showDashboard() {
       })
     );
     html += "</div>";
+
+    // First-launch prompt: if Pi is installed and its UMR gateway provider
+    // extension is missing or outdated, offer to install it.
+    if (piExt && piExt.detected && !piExt.up_to_date) {
+      html += '<div class="card"><h3>Pi extension</h3>' +
+        '<p class="state">Pi was detected, but the UMR gateway provider extension is ' +
+        (piExt.installed ? "out of date" : "not installed") +
+        '. It lets Pi discover UMR gateway models dynamically (refreshModels).</p>' +
+        '<div class="row"><button id="dashboard-install-pi-ext-btn" class="btn btn-primary btn-sm">' +
+        (piExt.installed ? "Update" : "Install") + ' Pi extension</button></div>' +
+        '<p class="field-help">Installs <code>' + esc(piExt.path) +
+        '</code> (UMR-managed extension file).</p></div>';
+    }
+
     setHtml(html);
     const dashRefresh = document.getElementById("dashboard-refresh-models-btn");
     if (dashRefresh) dashRefresh.addEventListener("click", refreshAgentModels);
+    const piExtBtn = document.getElementById("dashboard-install-pi-ext-btn");
+    if (piExtBtn) piExtBtn.addEventListener("click", async function () {
+      if (!await umrConfirm("Install the UMR gateway provider extension for Pi?\n\nWrites " + piExt.path + ".")) return;
+      try {
+        const r = await api("/api/v1/agents/pi/extension", { body: { confirm: true } });
+        toast("Pi extension " + (r.updated ? "installed" : "up to date") + ".", "ok");
+        showDashboard();
+      } catch (err) {
+        toast("Could not install Pi extension: " + errHtml(err), "err");
+      }
+    });
   } catch (err) {
     showError(err);
   }
