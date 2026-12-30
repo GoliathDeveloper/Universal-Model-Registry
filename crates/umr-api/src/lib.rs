@@ -343,6 +343,14 @@ impl Api {
         query: &str,
         req: &HttpRequest,
     ) -> Result<Value, ApiError> {
+        // Static agent-collection action: POST /api/v1/agents/refresh-models
+        // must come before the dynamic /api/v1/agents/{id} handling.
+        if path == "/api/v1/agents/refresh-models" {
+            if method != "POST" {
+                return Err(method_not_allowed("POST"));
+            }
+            return self.refresh_agent_models(req);
+        }
         // Dynamic agent routes: POST /api/v1/agents/{id}/inspect and
         // GET/PUT/DELETE /api/v1/agents/{id}.
         if let Some(rest) = path.strip_prefix("/api/v1/agents/") {
@@ -352,6 +360,14 @@ impl Api {
                         return Err(method_not_allowed("POST"));
                     }
                     return self.inspect_agent(id, req);
+                }
+            }
+            if let Some(id) = rest.strip_suffix("/default-model") {
+                if !id.is_empty() && !id.contains('/') {
+                    if method != "POST" {
+                        return Err(method_not_allowed("POST"));
+                    }
+                    return self.set_agent_default_model(id, req);
                 }
             }
             if !rest.is_empty() && !rest.contains('/') {
@@ -733,7 +749,7 @@ impl Api {
         })?;
 
         let config_file = match optional_str(&body, "config_file")? {
-            Some(path) => PathBuf::from(path),
+            Some(path) => expand_home_path(&path, &self.home),
             None => self.default_config_path(agent_id).ok_or_else(|| {
                 ApiError::bad_request(format!(
                     "config_file is required (no {agent_id} installation detected)"
@@ -814,6 +830,178 @@ impl Api {
             .map(PathBuf::from)
     }
 
+    /// `POST /api/v1/agents/{id}/default-model` — set the tool's default model
+    /// to `<provider>/<model>` in its own config:
+    ///
+    /// * OpenCode — top-level `"model"` in its config file;
+    /// * Pi — `defaultProvider` / `defaultModel` in the sibling `settings.json`.
+    ///
+    /// Backs up the config file first (when it exists) and writes atomically.
+    /// Only agents with a config writer (opencode, pi) are supported; other
+    /// agents return a 400.
+    fn set_agent_default_model(
+        &self,
+        agent_id: &str,
+        req: &HttpRequest,
+    ) -> Result<Value, ApiError> {
+        let body = parse_json_body(req)?;
+        require_confirm(&body)?;
+        let provider = required_str(&body, "provider")?;
+        let model = required_str(&body, "model")?;
+        let models: Option<Vec<String>> = match body.get("models") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(items)) => {
+                let mut out: Vec<String> = Vec::with_capacity(items.len());
+                for item in items {
+                    let s = item
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| {
+                            ApiError::bad_request(
+                                "field 'models' must be an array of non-empty strings",
+                            )
+                        })?;
+                    if !out.iter().any(|m| m == s) {
+                        out.push(s.to_string());
+                    }
+                }
+                Some(out)
+            }
+            Some(_) => {
+                return Err(ApiError::bad_request(
+                    "field 'models' must be an array of strings",
+                ))
+            }
+        };
+        let config_file = match optional_str(&body, "config_file")? {
+            Some(path) => expand_home_path(&path, &self.home),
+            None => self.default_config_path(agent_id).ok_or_else(|| {
+                ApiError::bad_request(format!(
+                    "config_file is required (no {agent_id} installation detected)"
+                ))
+            })?,
+        };
+
+        let _guard = self.lock_write();
+        let backups: Vec<String> = match agent_id {
+            "opencode" => {
+                let b = umr_adapters::apply_opencode_default_model(&config_file, &provider, &model)
+                    .map_err(|e| {
+                        ApiError::internal(format!("could not update OpenCode config: {e}"))
+                    })?;
+                vec![b.id]
+            }
+            "pi" => {
+                let base_url = self
+                    .load_or_new()
+                    .ok()
+                    .and_then(|reg| reg.providers.get(&provider).map(|p| p.base_url.clone()));
+                let bs = umr_adapters::apply_pi_default_model(
+                    &config_file,
+                    &provider,
+                    &model,
+                    base_url.as_deref(),
+                    models.as_deref(),
+                )
+                .map_err(|e| {
+                    ApiError::internal(format!("could not update Pi config/settings: {e}"))
+                })?;
+                bs.into_iter().map(|b| b.id).collect()
+            }
+            _ => {
+                return Err(ApiError::bad_request(format!(
+                    "agent '{agent_id}' has no config writer; only opencode and pi support default-model updates"
+                )))
+            }
+        };
+        self.record_run(
+            "agent_default_model",
+            json!({
+                "agent": agent_id,
+                "provider": provider,
+                "model": model,
+                "models_declared": models.as_ref().map(|m| m.len()),
+                "config": config_file.display().to_string(),
+            }),
+        );
+        Ok(json!({
+            "updated": true,
+            "agent": agent_id,
+            "provider": provider,
+            "model": model,
+            "config_file": config_file.display().to_string(),
+            "backups": backups,
+        }))
+    }
+
+    /// `POST /api/v1/agents/refresh-models` — rewrite the `umr-gateway`
+    /// provider's declared model list in every detected sync-capable agent
+    /// config (OpenCode, Pi) from the gateway's currently enabled models
+    /// (available deployments with enabled providers and enabled models).
+    ///
+    /// Backs up each config before writing; agents without a `umr-gateway`
+    /// provider entry are reported as not configured and left untouched.
+    fn refresh_agent_models(&self, req: &HttpRequest) -> Result<Value, ApiError> {
+        let body = parse_json_body(req)?;
+        require_confirm(&body)?;
+
+        let _guard = self.lock_write();
+        let reg = self.load_or_new()?;
+        let models = gateway_model_ids(&reg);
+        let gateway_base = reg.providers.get("umr-gateway").map(|p| p.base_url.clone());
+
+        let mut agents = Vec::new();
+        for agent in ["opencode", "pi"] {
+            let Some(path) = self.default_config_path(agent) else {
+                agents.push(json!({ "agent": agent, "detected": false, "updated": false }));
+                continue;
+            };
+            let outcome = match agent {
+                "opencode" => umr_adapters::refresh_opencode_models(&path, "umr-gateway"),
+                "pi" => umr_adapters::refresh_pi_models(
+                    &path,
+                    "umr-gateway",
+                    gateway_base.as_deref(),
+                    &models,
+                ),
+                _ => unreachable!("sync-capable agents listed above"),
+            };
+            match outcome {
+                Ok(Some(backup)) => agents.push(json!({
+                    "agent": agent,
+                    "detected": true,
+                    "updated": true,
+                    "models": models.len(),
+                    "config_file": path.display().to_string(),
+                    "backup": backup.id,
+                })),
+                Ok(None) => agents.push(json!({
+                    "agent": agent,
+                    "detected": true,
+                    "updated": false,
+                    "reason": "umr-gateway provider not configured in the agent config",
+                    "config_file": path.display().to_string(),
+                })),
+                Err(e) => agents.push(json!({
+                    "agent": agent,
+                    "detected": true,
+                    "updated": false,
+                    "error": e.to_string(),
+                    "config_file": path.display().to_string(),
+                })),
+            }
+        }
+        self.record_run(
+            "agents_refresh_models",
+            json!({ "gateway_models": models.len() }),
+        );
+        Ok(json!({
+            "refreshed": true,
+            "gateway_models": models,
+            "agents": agents,
+        }))
+    }
+
     // -- Import -------------------------------------------------------------
 
     /// Register the OpenCode Go provider + catalog models/deployments.
@@ -875,8 +1063,8 @@ impl Api {
         let body = parse_json_body(req)?;
         let agent = required_str(&body, "agent")?;
         let config_file = required_str(&body, "config_file")?;
-        let (parsed, proposal, ownerships) =
-            build_import(&agent, Path::new(&config_file), &self.home)?;
+        let config_path = expand_home_path(&config_file, &self.home);
+        let (parsed, proposal, ownerships) = build_import(&agent, &config_path, &self.home)?;
         Ok(proposal_json(&proposal, &ownerships, &parsed))
     }
 
@@ -886,10 +1074,10 @@ impl Api {
         let config_file = required_str(&body, "config_file")?;
         require_confirm(&body)?;
         let selection = parse_provider_selection(&body)?;
+        let config_path = expand_home_path(&config_file, &self.home);
 
         let _guard = self.lock_write();
-        let (parsed, proposal, _ownerships) =
-            build_import(&agent, Path::new(&config_file), &self.home)?;
+        let (parsed, proposal, _ownerships) = build_import(&agent, &config_path, &self.home)?;
         let proposal = match selection {
             Some(ids) => filter_import_proposal(proposal, &ids)?,
             None => proposal,
@@ -1001,12 +1189,12 @@ impl Api {
         let agent = required_str(&body, "agent")?;
         let agent_config = required_str(&body, "agent_config")?;
         let ownership = ownership_from_body(&body)?;
-        let (_kind, _reg, plan) =
-            self.compute_sync_plan(&agent, Path::new(&agent_config), ownership)?;
+        let config_path = expand_home_path(&agent_config, &self.home);
+        let (_kind, _reg, plan) = self.compute_sync_plan(&agent, &config_path, ownership)?;
         Ok(sync_plan_json(
             &agent,
             &self.registry_path,
-            Path::new(&agent_config),
+            &config_path,
             ownership,
             &plan,
         ))
@@ -1020,8 +1208,8 @@ impl Api {
         require_confirm(&body)?;
 
         let _guard = self.lock_write();
-        let config_path = Path::new(&agent_config);
-        let (kind, reg, plan) = self.compute_sync_plan(&agent, config_path, ownership)?;
+        let config_path = expand_home_path(&agent_config, &self.home);
+        let (kind, reg, plan) = self.compute_sync_plan(&agent, &config_path, ownership)?;
         if !plan.conflicts.is_empty() {
             return Err(ApiError::conflict(format!(
                 "unresolved sync conflicts; nothing written: {}",
@@ -1030,9 +1218,9 @@ impl Api {
         }
         let result = match kind {
             AgentKind::OpenCode => {
-                umr_adapters::opencode_sync::sync_opencode(config_path, &reg, ownership)
+                umr_adapters::opencode_sync::sync_opencode(&config_path, &reg, ownership)
             }
-            AgentKind::Pi => umr_adapters::sync_pi(config_path, &reg, ownership),
+            AgentKind::Pi => umr_adapters::sync_pi(&config_path, &reg, ownership),
             _ => unreachable!("sync_agent_kind filters to opencode/pi"),
         }
         .map_err(|e| ApiError::internal(format!("sync failed: {e}")))?;
@@ -1068,12 +1256,12 @@ impl Api {
         require_confirm(&body)?;
 
         let _guard = self.lock_write();
-        let config_path = Path::new(&agent_config);
+        let config_path = expand_home_path(&agent_config, &self.home);
         let kind = sync_agent_kind(&agent)?;
-        let backup = locate_agent_backup(config_path, &backup_id)?;
+        let backup = locate_agent_backup(&config_path, &backup_id)?;
         match kind {
-            AgentKind::OpenCode => umr_adapters::rollback_opencode(config_path, &backup),
-            AgentKind::Pi => umr_adapters::rollback_pi(config_path, &backup),
+            AgentKind::OpenCode => umr_adapters::rollback_opencode(&config_path, &backup),
+            AgentKind::Pi => umr_adapters::rollback_pi(&config_path, &backup),
             _ => unreachable!("sync_agent_kind filters to opencode/pi"),
         }
         .map_err(|e| ApiError::internal(format!("rollback failed: {e}")))?;
@@ -1101,9 +1289,10 @@ impl Api {
             .iter()
             .find(|(k, _)| k == "agent_config")
             .map(|(_, v)| v.clone())
-            .filter(|v| !v.is_empty());
+            .filter(|v| !v.is_empty())
+            .map(|p| expand_home_path(&p, &self.home));
         let backups: Vec<Value> = match agent_config {
-            Some(path) => list_agent_backups(Path::new(&path))
+            Some(path) => list_agent_backups(&path)
                 .into_iter()
                 .map(|(id, files)| {
                     json!({
@@ -2294,7 +2483,7 @@ impl Api {
             listener,
             registry,
             Arc::new(ReqwestTransport::default()),
-            Arc::new(umr_secrets::InMemorySecretStore::new()),
+            Arc::clone(&self.secrets_backend),
             Arc::new(sink_bridge),
         )
         .map_err(|e| ApiError::internal(format!("failed to start gateway: {e}")))?;
@@ -2741,6 +2930,7 @@ fn apply_model_fields(model: &mut Model, body: &Value) -> Result<(), ApiError> {
             })?)
         };
     }
+    merge_bool(&mut model.enabled, body, "enabled")?;
     Ok(())
 }
 
@@ -3490,6 +3680,57 @@ type ImportContext = (
     Vec<(String, ProposedOwnership)>,
 );
 
+/// Expand a leading `~` or `~/` in a user-supplied path against `home`.
+///
+/// UI and API callers paste shell-style paths (`~/.config/opencode/opencode.jsonc`)
+/// that no shell has expanded, so every path taken from a JSON body or query
+/// string goes through this before touching the filesystem. Anything else is
+/// returned unchanged.
+/// Gateway-served model ids: the unique `deployment.model_id`s of available
+/// deployments whose provider and model are both enabled (same selection the
+/// gateway uses for `GET /v1/models` and the Add-UMR-gateway model picker).
+fn gateway_model_ids(reg: &Registry) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for d in reg.deployments.values() {
+        if !d.available {
+            continue;
+        }
+        let Some(provider) = reg.providers.get(&d.provider) else {
+            continue;
+        };
+        if !provider.enabled {
+            continue;
+        }
+        if reg
+            .models
+            .get(&d.model)
+            .map(|m| !m.enabled)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let mid = if d.model_id.trim().is_empty() {
+            d.model.clone()
+        } else {
+            d.model_id.clone()
+        };
+        if !mid.is_empty() && !out.iter().any(|m| m == &mid) {
+            out.push(mid);
+        }
+    }
+    out
+}
+
+fn expand_home_path(raw: &str, home: &Path) -> PathBuf {
+    if raw == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return home.join(rest);
+    }
+    PathBuf::from(raw)
+}
+
 fn build_import(agent: &str, config_file: &Path, home: &Path) -> Result<ImportContext, ApiError> {
     let adapter = adapter_for(agent).ok_or_else(|| {
         ApiError::bad_request(format!(
@@ -3730,6 +3971,19 @@ fn plan_import_apply(
             Some(existing) if *existing == desired => {
                 plan.already_present.push(format!("provider {}", source.id));
             }
+            // Same endpoint, protocol and kind but a different credential or
+            // display name: keep the existing provider (never overwrite the
+            // user's credential choice) and treat the import as a no-op.
+            Some(existing)
+                if existing.base_url == desired.base_url
+                    && existing.protocol == desired.protocol
+                    && existing.kind == desired.kind =>
+            {
+                plan.already_present.push(format!(
+                    "provider {} (existing definition kept: same endpoint and protocol)",
+                    source.id
+                ));
+            }
             Some(_) => {
                 plan.conflicts.push(format!(
                     "provider '{}' already exists with a different definition; skipped",
@@ -3764,6 +4018,17 @@ fn plan_import_apply(
                         "deployment '{deployment_key}' already exists with a different definition; skipped"
                     ));
                 }
+                continue;
+            }
+            // Same provider + upstream model id already deployed under another
+            // (human-chosen) key: already covered, do not duplicate.
+            if reg
+                .deployments
+                .values()
+                .any(|d| d.provider == source.id && d.model_id == model_id)
+            {
+                plan.already_present
+                    .push(format!("deployment for {model_id} on {}", source.id));
                 continue;
             }
             if plan
@@ -3979,6 +4244,23 @@ fn restrict_file(_path: &Path) -> io::Result<()> {
 
 /// Return `true` only for loopback hosts: `localhost`, `::1`, `[::1]`, or any
 /// loopback IP literal (`127.0.0.0/8`, `::1`).
+/// Platform secret backend for the API binaries and the in-process gateway.
+///
+/// On macOS this is the real Keychain backend (`keychain:` refs resolve via the
+/// `security` CLI); elsewhere the in-memory store is used. `environment:` refs
+/// always resolve directly from the process environment and never touch a
+/// backend.
+pub fn platform_secret_backend() -> Arc<dyn umr_secrets::SecretStoreBackend> {
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(umr_secrets::KeychainSecretStore)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Arc::new(umr_secrets::InMemorySecretStore::new())
+    }
+}
+
 pub fn is_loopback_host(host: &str) -> bool {
     let trimmed = host.trim();
     if trimmed.eq_ignore_ascii_case("localhost") {
@@ -4467,6 +4749,171 @@ mod tests {
     }
 
     #[test]
+    fn agent_default_model_sets_opencode_and_pi_settings() {
+        let (dir, api) = setup("agent-default-model");
+        let oc_dir = dir.path.join(".config").join("opencode");
+        fs::create_dir_all(&oc_dir).unwrap();
+        let oc_cfg = oc_dir.join("opencode.jsonc");
+        fs::write(
+            &oc_cfg,
+            r#"{"model":"old/model","providers":{"umr-gateway":{"name":"UMR Gateway","models":{"old":{"name":"old"}}}}}"#,
+        )
+        .unwrap();
+
+        let resp = post(
+            &api,
+            "/api/v1/agents/opencode/default-model",
+            json!({
+                "confirm": true,
+                "provider": "umr-gateway",
+                "model": "glm-5.3-flash",
+                "models": ["glm-5.3-flash", "other-model"]
+            }),
+        );
+        assert_eq!(resp.status, 200, "body: {}", resp.body_string());
+        let v = body_json(&resp);
+        assert_eq!(v["updated"], true);
+        let text = fs::read_to_string(&oc_cfg).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["model"], "umr-gateway/glm-5.3-flash");
+        let ug = &json["providers"]["umr-gateway"];
+        assert_eq!(ug["discovery"]["format"], "openai");
+        assert_eq!(ug["package"], "@opencode/ai/providers/openai-compatible");
+        assert!(
+            ug.get("models").is_none(),
+            "static models map replaced by discovery"
+        );
+
+        let pi_dir = dir.path.join(".pi").join("agent");
+        fs::create_dir_all(&pi_dir).unwrap();
+        fs::write(
+            pi_dir.join("models.json"),
+            r#"{"providers":{"umr-gateway":{"models":[{"id":"umr-gateway"}]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            pi_dir.join("settings.json"),
+            r#"{"defaultProvider":"old","defaultModel":"old-model","x":1}"#,
+        )
+        .unwrap();
+        let resp = post(
+            &api,
+            "/api/v1/agents/pi/default-model",
+            json!({
+                "confirm": true,
+                "provider": "umr-gateway",
+                "model": "glm-5.3-flash",
+                "models": ["glm-5.3-flash", "other-model"]
+            }),
+        );
+        assert_eq!(resp.status, 200, "body: {}", resp.body_string());
+        let text = fs::read_to_string(pi_dir.join("settings.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["defaultProvider"], "umr-gateway");
+        assert_eq!(json["defaultModel"], "glm-5.3-flash");
+        assert_eq!(json["x"], 1);
+        let mv: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(pi_dir.join("models.json")).unwrap()).unwrap();
+        let ug_models = mv["providers"]["umr-gateway"]["models"].as_array().unwrap();
+        assert_eq!(ug_models.len(), 2);
+        assert_eq!(ug_models[0]["id"], "glm-5.3-flash");
+
+        let resp = post(
+            &api,
+            "/api/v1/agents/aider/default-model",
+            json!({"confirm": true, "provider": "umr-gateway", "model": "m"}),
+        );
+        assert_eq!(resp.status, 400);
+        let resp = post(
+            &api,
+            "/api/v1/agents/opencode/default-model",
+            json!({"provider": "umr-gateway", "model": "m"}),
+        );
+        assert_eq!(resp.status, 400);
+    }
+
+    #[test]
+    fn refresh_agent_models_rewrites_gateway_model_lists() {
+        let (dir, api) = setup("refresh-models");
+        let oc_dir = dir.path.join(".config").join("opencode");
+        fs::create_dir_all(&oc_dir).unwrap();
+        let oc_cfg = oc_dir.join("opencode.jsonc");
+        fs::write(
+            &oc_cfg,
+            r#"{"model":"umr-gateway/old","providers":{"umr-gateway":{"name":"UMR Gateway","models":{"old":{"name":"old"}}}}}"#,
+        )
+        .unwrap();
+        let pi_dir = dir.path.join(".pi").join("agent");
+        fs::create_dir_all(&pi_dir).unwrap();
+        fs::write(
+            pi_dir.join("models.json"),
+            r#"{"providers":{"umr-gateway":{"models":[{"id":"old"}]}}}"#,
+        )
+        .unwrap();
+
+        let resp = post(
+            &api,
+            "/api/v1/agents/refresh-models",
+            json!({"confirm": true}),
+        );
+        assert_eq!(resp.status, 200, "body: {}", resp.body_string());
+        let v = body_json(&resp);
+        assert_eq!(v["refreshed"], true);
+        let agents = v["agents"].as_array().unwrap();
+        assert!(agents
+            .iter()
+            .any(|a| a["agent"] == "opencode" && a["updated"] == true));
+        assert!(agents
+            .iter()
+            .any(|a| a["agent"] == "pi" && a["updated"] == true));
+
+        let text = fs::read_to_string(&oc_cfg).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let ug = &json["providers"]["umr-gateway"];
+        assert_eq!(ug["discovery"]["format"], "openai");
+        assert_eq!(ug["package"], "@opencode/ai/providers/openai-compatible");
+        assert!(
+            ug.get("models").is_none(),
+            "static models cleared for discovery"
+        );
+        assert_eq!(json["model"], "umr-gateway/old", "default model untouched");
+
+        let pv: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(pi_dir.join("models.json")).unwrap()).unwrap();
+        let pmodels = pv["providers"]["umr-gateway"]["models"].as_array().unwrap();
+        assert!(pmodels
+            .iter()
+            .any(|m| m["id"] == "z-ai/glm-5.3-flash:floor"));
+
+        let resp = post(&api, "/api/v1/agents/refresh-models", json!({}));
+        assert_eq!(resp.status, 400);
+    }
+
+    #[test]
+    fn import_plan_expands_tilde_config_path() {
+        let (dir, api) = setup("import-tilde");
+        let cfg_dir = dir.path.join(".config").join("opencode");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(cfg_dir.join("opencode.jsonc"), OPENCODE_FIXTURE).unwrap();
+
+        let resp = post(
+            &api,
+            "/api/v1/import/plan",
+            json!({"agent": "opencode", "config_file": "~/.config/opencode/opencode.jsonc"}),
+        );
+        assert_eq!(resp.status, 200, "body: {}", resp.body_string());
+        let v = body_json(&resp);
+        assert!(
+            v["providers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["id"] == "groq"),
+            "tilde path should resolve against the API home"
+        );
+    }
+
+    #[test]
     fn import_plan_is_read_only_and_redacts_credentials() {
         let (dir, api) = setup("import-plan");
         let fixture = dir.path.join("opencode.jsonc");
@@ -4645,6 +5092,59 @@ mod tests {
             fs::read_to_string(api.registry_path()).unwrap(),
             before,
             "conflicting selection must not modify the registry"
+        );
+    }
+
+    #[test]
+    fn import_apply_same_endpoint_existing_provider_is_already_present() {
+        let (dir, api) = setup("import-same-endpoint");
+        // OpenRouter entry with only models: built-in defaults give it the same
+        // endpoint/protocol as the sample registry's openrouter provider (which
+        // uses a keychain credential). Importing must not conflict or overwrite.
+        let fixture = dir.path.join("opencode.jsonc");
+        fs::write(
+            &fixture,
+            r#"{"providers":{"openrouter":{"models":{"z-ai/glm-5.3-flash:floor":{"name":"GLM 5.3 Flash"}}}}}"#,
+        )
+        .unwrap();
+        let before = fs::read_to_string(api.registry_path()).unwrap();
+
+        let resp = post(
+            &api,
+            "/api/v1/import/apply",
+            json!({
+                "agent": "opencode",
+                "config_file": fixture.display().to_string(),
+                "confirm": true,
+                "providers": ["openrouter"]
+            }),
+        );
+        assert_eq!(resp.status, 200, "body: {}", resp.body_string());
+        let v = body_json(&resp);
+        assert_eq!(v["applied"], false);
+        assert_eq!(v["conflicts"], json!([]));
+        assert!(
+            v["already_present"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s.as_str().unwrap().contains("openrouter")),
+            "openrouter should be reported already present, got: {}",
+            v["already_present"]
+        );
+        let reg = umr_config::load_registry(api.registry_path()).unwrap();
+        let existing = reg.providers.get("openrouter").expect("openrouter kept");
+        assert!(
+            matches!(
+                existing.authentication,
+                umr_core::provider::Authentication::Bearer { .. }
+            ),
+            "existing credential choice must not be overwritten"
+        );
+        assert_eq!(
+            fs::read_to_string(api.registry_path()).unwrap(),
+            before,
+            "no write when everything is already present"
         );
     }
 
@@ -6304,7 +6804,7 @@ mod tests {
             body: Vec::new(),
         });
         assert_eq!(resp.status, 405);
-        let js = get(&api, "/app.js").body_string();
+        let js = get(&api, "/js/gateway.js").body_string();
         assert!(js.contains("/api/v1/gateway/status"));
         assert!(js.contains("/api/v1/gateway/start"));
         assert!(js.contains("/api/v1/gateway/stop"));

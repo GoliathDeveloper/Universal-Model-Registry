@@ -458,7 +458,14 @@ fn serialize_map_provider(p: &OpencodeProvider) -> JsonValue {
 }
 
 /// Candidate file names for OpenCode configuration, relative to a base dir.
-const CONFIG_FILENAMES: [&str; 2] = ["opencode.jsonc", "opencode/config.json"];
+const CONFIG_FILENAMES: [&str; 6] = [
+    ".config/opencode/opencode.jsonc",
+    ".config/opencode/opencode.json",
+    ".config/opencode.jsonc",
+    ".config/opencode/config.json",
+    "opencode.jsonc",
+    "opencode/config.json",
+];
 
 /// Environment variables that commonly carry OpenCode-related credentials.
 const KNOWN_ENV_VARS: [&str; 3] = ["OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
@@ -517,18 +524,19 @@ pub fn detect_opencode() -> AdapterResult<Vec<AgentInstallation>> {
 
 /// Read-only OpenCode detection against an explicit base directory.
 ///
-/// The four candidate paths, all read-only, are checked in this order:
+/// Candidate paths, all read-only, checked in this order:
 ///
 /// ```text
+/// {base}/.config/opencode/opencode.jsonc   (real-world OpenCode location)
+/// {base}/.config/opencode/opencode.json
 /// {base}/.config/opencode.jsonc
 /// {base}/.config/opencode/config.json
 /// {base}/opencode.jsonc
 /// {base}/opencode/config.json
 /// ```
 ///
-/// With `base == $HOME` and `base == cwd` this is exactly the set of paths the
-/// public [`detect_opencode`] checks. Returns `Err(NotInstalled)` when no
-/// candidate exists.
+/// With `base == $HOME` this covers the standard per-user config and the
+/// legacy flat layouts. Returns `Err(NotInstalled)` when no candidate exists.
 pub fn detect_opencode_in(base: &Path) -> AdapterResult<Vec<AgentInstallation>> {
     let candidates: Vec<PathBuf> = CONFIG_FILENAMES
         .iter()
@@ -930,6 +938,28 @@ mod tests {
         assert_eq!(statuses.len(), 1);
         assert_eq!(statuses[0].status, CredentialStatusKind::Present);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_in_real_dotconfig_path() {
+        let dir =
+            std::env::temp_dir().join(format!("umr-opencode-dotconfig-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg_dir = dir.join(".config").join("opencode");
+        fs::create_dir_all(&cfg_dir).expect("temp dir");
+        fs::write(
+            cfg_dir.join("opencode.jsonc"),
+            r#"{"providers":[{"id":"openrouter","apiKey":"${OPENROUTER_API_KEY}"}]}"#,
+        )
+        .expect("write fixture");
+
+        let installations = detect_opencode_in(&dir).expect("dotconfig opencode.jsonc detected");
+        assert_eq!(installations.len(), 1);
+        assert_eq!(
+            installations[0].config_paths[0],
+            cfg_dir.join("opencode.jsonc").to_string_lossy()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

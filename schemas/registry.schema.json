@@ -475,6 +475,11 @@
             "null"
           ]
         },
+        "enabled": {
+          "default": true,
+          "description": "Whether the model is enabled. Disabled models are hidden from the gateway and skipped when resolving candidates. Defaults to enabled.",
+          "type": "boolean"
+        },
         "local_path": {
           "description": "Optional local model path (for locally hosted models).",
           "type": [

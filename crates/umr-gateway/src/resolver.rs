@@ -53,6 +53,14 @@ pub fn resolve_candidates(
         .iter()
         .filter(|(_, d)| d.model == requested_model_id || d.model_id == requested_model_id)
         .filter(|(_, d)| d.available)
+        // A model marked disabled in the registry is not routable.
+        .filter(|(_, d)| {
+            registry
+                .models
+                .get(&d.model)
+                .map(|m| m.enabled)
+                .unwrap_or(true)
+        })
         .filter_map(|(_, d)| {
             // Join to the provider; unknown references cannot form a candidate.
             let provider = registry.providers.get(&d.provider)?;

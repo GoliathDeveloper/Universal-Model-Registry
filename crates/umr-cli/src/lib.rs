@@ -839,6 +839,9 @@ fn cmd_serve(path: &Path, host: &str, port: u16, allow_remote: bool) -> UmrResul
     })?;
     println!("umr serve listening on http://{host}:{port}");
     let transport: Arc<dyn ChatTransport> = Arc::new(ReqwestTransport::new());
+    #[cfg(all(feature = "keychain", target_os = "macos"))]
+    let secrets: Arc<dyn SecretStoreBackend> = Arc::new(KeychainSecretStore);
+    #[cfg(not(all(feature = "keychain", target_os = "macos")))]
     let secrets: Arc<dyn SecretStoreBackend> = Arc::new(InMemorySecretStore::new());
     umr_gateway::serve(listener, registry, transport, secrets)
         .map_err(|e| umr_core::error::Error::operational(format!("gateway server error: {e}")))
@@ -1666,6 +1669,19 @@ fn plan_import_apply(
             Some(existing) if *existing == desired => {
                 plan.already_present.push(format!("provider {}", source.id));
             }
+            // Same endpoint, protocol and kind but a different credential or
+            // display name: keep the existing provider (never overwrite the
+            // user's credential choice) and treat the import as a no-op.
+            Some(existing)
+                if existing.base_url == desired.base_url
+                    && existing.protocol == desired.protocol
+                    && existing.kind == desired.kind =>
+            {
+                plan.already_present.push(format!(
+                    "provider {} (existing definition kept: same endpoint and protocol)",
+                    source.id
+                ));
+            }
             Some(_) => {
                 plan.conflicts.push(format!(
                     "provider '{}' already exists with a different definition; skipped",
@@ -1704,6 +1720,17 @@ fn plan_import_apply(
                         "deployment '{deployment_key}' already exists with a different definition; skipped"
                     ));
                 }
+                continue;
+            }
+            // Same provider + upstream model id already deployed under another
+            // (human-chosen) key: already covered, do not duplicate.
+            if reg
+                .deployments
+                .values()
+                .any(|d| d.provider == source.id && d.model_id == model_id)
+            {
+                plan.already_present
+                    .push(format!("deployment for {model_id} on {}", source.id));
                 continue;
             }
             if plan

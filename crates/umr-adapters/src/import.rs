@@ -8,7 +8,7 @@
 //! secret values (spec §13). Reuses the existing `opencode::*` helpers rather
 //! than reimplementing their rules.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::error::AdapterResult;
 use crate::import_adapter::{
@@ -16,8 +16,8 @@ use crate::import_adapter::{
 };
 use crate::opencode::{api_key_status, parse_opencode_config, OpencodeConfig, OpencodeProvider};
 use crate::types::{
-    AgentInstallation, AgentKind, ConfigFormat, CredentialStatus, CredentialStatusKind,
-    ImportNotes, ImportProposal, ImportableProvider, ParsedAgentConfig, ProposedOwnership,
+    AgentInstallation, AgentKind, ConfigFormat, CredentialStatusKind, ImportNotes, ImportProposal,
+    ImportableProvider, ParsedAgentConfig, ProposedOwnership,
 };
 
 /// Classify one raw credential string into a [`CredentialStatusKind`].
@@ -92,27 +92,14 @@ pub fn opencode_import_notes(configs: &[OpencodeConfig]) -> ImportNotes {
     }
 
     // Within a single config: flag duplicate ids and providers that cannot
-    // become a Provider (no endpoint + no credential).
+    // become a Provider (no endpoint + no credential). Route through the
+    // shared AgentProvider view so built-in provider defaults (e.g. OpenRouter)
+    // are applied exactly as the adapter path does.
     for config in configs {
-        let mut seen_ids: HashSet<String> = HashSet::new();
-        for p in &config.providers {
-            if !seen_ids.insert(p.id.clone()) {
-                notes.unsupported.push(format!(
-                    "duplicate provider '{}' in one config; importing first occurrence",
-                    p.id
-                ));
-                continue;
-            }
-
-            let credential = classify_credential(p.api_key.as_deref());
-            let has_endpoint = p.api_base.as_deref().is_some_and(|s| !s.trim().is_empty());
-            if !has_endpoint && credential == CredentialStatusKind::Missing {
-                notes.unsupported.push(format!(
-                    "provider '{}' cannot become a Provider: no endpoint and no credential",
-                    p.id
-                ));
-            }
-        }
+        let mut agents = opencode_to_agent_providers(&config.providers);
+        crate::import_adapter::fill_known_provider_defaults(&mut agents);
+        let within = crate::import_adapter::default_import_notes(&agents);
+        notes.unsupported.extend(within.unsupported);
     }
 
     // Deterministic ordering keeps `plan_opencode_import` stable.
@@ -129,20 +116,9 @@ pub fn plan_opencode_import(
     installation: &AgentInstallation,
 ) -> ImportProposal {
     let parsed = opencode_to_agent_config(config);
-    let providers = opencode_import_providers(config);
-    let mut credentials = crate::opencode::opencode_credentials(config);
-    // Surface credentials for providers synthesised from config references
-    // (notably `opencode-go/<model>` in top-level `model`/`agents.<id>.model`).
-    for provider in &parsed.providers {
-        if credentials.iter().all(|c| c.provider != provider.id) {
-            credentials.push(CredentialStatus {
-                provider: provider.id.clone(),
-                label: provider.id.clone(),
-                status: crate::import_adapter::classify_credential_expr(&provider.credential),
-            });
-        }
-    }
-    let notes = opencode_import_notes(std::slice::from_ref(config));
+    let providers = crate::import_adapter::import_providers_from_agents(&parsed.providers);
+    let credentials = crate::import_adapter::credential_statuses(&parsed);
+    let notes = crate::import_adapter::default_import_notes(&parsed.providers);
 
     ImportProposal {
         installation: installation.clone(),
@@ -169,6 +145,7 @@ pub fn plan_import(
 /// one extraction path.
 fn opencode_to_agent_config(config: &OpencodeConfig) -> ParsedAgentConfig {
     let mut providers = opencode_to_agent_providers(&config.providers);
+    crate::import_adapter::fill_known_provider_defaults(&mut providers);
     let referenced_models = config.opencode_go_referenced_models();
     let has_opencode_go_entry = config
         .providers
@@ -314,6 +291,48 @@ mod tests {
             .unsupported
             .iter()
             .any(|n| n.contains("localonly")));
+    }
+
+    #[test]
+    fn openrouter_builtin_defaults_make_it_importable() {
+        let config = config_from(
+            r#"{"providers":{"openrouter":{"models":{"z-ai/glm-5.3-flash:floor":{"name":"GLM 5.3 Flash"}}}}}"#,
+        );
+        let parsed = opencode_to_agent_config(&config);
+        let provider = parsed
+            .providers
+            .iter()
+            .find(|p| p.id == "openrouter")
+            .expect("openrouter present");
+        assert_eq!(
+            provider.base_url.as_deref(),
+            Some("https://openrouter.ai/api/v1")
+        );
+        assert_eq!(
+            provider.credential,
+            crate::types::CredentialExpression::EnvRef("OPENROUTER_API_KEY".to_string())
+        );
+
+        let providers = opencode_import_providers(&config);
+        let (p, ownership) = providers
+            .iter()
+            .find(|(p, _)| p.id == "openrouter")
+            .expect("openrouter importable");
+        assert!(p.credential_importable);
+        assert_eq!(*ownership, ProposedOwnership::UmrManaged);
+
+        let proposal = plan_opencode_import(&config, &installation());
+        let cred = proposal
+            .credentials
+            .iter()
+            .find(|c| c.provider == "openrouter")
+            .expect("credential status present");
+        assert_eq!(cred.status, CredentialStatusKind::EnvironmentRef);
+        assert!(
+            proposal.notes.unsupported.is_empty(),
+            "openrouter must not be flagged unsupported: {:?}",
+            proposal.notes.unsupported
+        );
     }
 
     #[test]

@@ -37,6 +37,14 @@ pub struct Model {
     /// Provenance of the most important metadata (spec §7.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<MetadataSource>,
+    /// Whether the model is enabled. Disabled models are hidden from the
+    /// gateway and skipped when resolving candidates. Defaults to enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Input/output modalities of a model.
@@ -78,6 +86,7 @@ impl Model {
             tokenizer: None,
             architecture: None,
             provenance: None,
+            enabled: true,
         }
     }
 

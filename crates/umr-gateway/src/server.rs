@@ -611,6 +611,15 @@ impl Gateway {
             if !deployment.available {
                 continue;
             }
+            // Disabled models are hidden from /v1/models as well as routing.
+            if registry
+                .models
+                .get(&deployment.model)
+                .map(|m| !m.enabled)
+                .unwrap_or(false)
+            {
+                continue;
+            }
             let Some(provider) = registry.providers.get(&deployment.provider) else {
                 continue;
             };
@@ -772,8 +781,14 @@ impl Gateway {
                 Authentication::None | Authentication::Other(_) => None,
             };
 
-            let headers: Vec<AuthHeader> =
+            let mut headers: Vec<AuthHeader> =
                 auth_headers(&cand.provider.authentication, resolved_secret.as_deref());
+            if is_opencode_hosted(provider_key, &cand.provider.base_url) {
+                headers.push(AuthHeader {
+                    name: "x-opencode-session".to_string(),
+                    value: opencode_session_id(),
+                });
+            }
             let url = route_url(cand);
 
             if streaming {
@@ -855,9 +870,14 @@ impl Gateway {
                     ));
                 } else {
                     // 5xx, 429, or any other non-2xx: retry the next candidate.
-                    self.breaker.record_failure(provider_key, now);
+                    // 429 (rate limit / quota) is not a provider fault: it does
+                    // not trip the circuit breaker.
+                    if status != 429 {
+                        self.breaker.record_failure(provider_key, now);
+                    }
+                    let body_text = read_body_limited(&mut *body, 64 * 1024);
                     last_identity = ResponseIdentity::from_response(&resp_headers, None);
-                    last_error = format!("provider `{provider_key}` returned status {status}");
+                    last_error = upstream_failure_message(provider_key, status, &body_text);
                     continue;
                 }
             }
@@ -973,11 +993,14 @@ impl Gateway {
                 ));
             } else {
                 // 5xx, 429, or any other non-2xx: retry the next candidate.
-                self.breaker.record_failure(provider_key, now);
+                // 429 (rate limit / quota) does not trip the circuit breaker.
+                if status != 429 {
+                    self.breaker.record_failure(provider_key, now);
+                }
                 let body_value = serde_json::from_str::<Value>(&upstream.body).ok();
                 last_identity =
                     ResponseIdentity::from_response(&upstream.headers, body_value.as_ref());
-                last_error = format!("provider `{provider_key}` returned status {status}");
+                last_error = upstream_failure_message(provider_key, status, &upstream.body);
                 continue;
             }
         }
@@ -1101,6 +1124,57 @@ fn kind_rank(kind: ProviderKind) -> u8 {
         ProviderKind::Network => 1,
         ProviderKind::Hosted => 2,
     }
+}
+
+/// OpenCode-hosted inference (`opencode-go` / `opencode` / any `opencode.ai`
+/// endpoint) requires a per-conversation `x-opencode-session` routing header.
+fn is_opencode_hosted(provider_key: &str, base_url: &str) -> bool {
+    provider_key == "opencode-go" || provider_key == "opencode" || base_url.contains("opencode.ai")
+}
+
+/// Human-readable upstream error text from an error response body
+/// (OpenAI-style `error.message`, a plain `message`, an `error` string, or a
+/// short raw excerpt). Never includes headers or credentials.
+fn upstream_error_text(body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(m) = v
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+        {
+            return Some(m.to_string());
+        }
+        if let Some(m) = v.get("message").and_then(Value::as_str) {
+            return Some(m.to_string());
+        }
+        if let Some(m) = v.get("error").and_then(Value::as_str) {
+            return Some(m.to_string());
+        }
+    }
+    Some(trimmed.chars().take(200).collect())
+}
+
+/// `last_error` text for a failed upstream call, including the upstream message.
+fn upstream_failure_message(provider_key: &str, status: u16, body: &str) -> String {
+    match upstream_error_text(body) {
+        Some(msg) => format!("provider `{provider_key}` returned status {status}: {msg}"),
+        None => format!("provider `{provider_key}` returned status {status}"),
+    }
+}
+
+/// Unique session id for the `x-opencode-session` routing header.
+fn opencode_session_id() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("umr-{t:x}-{n:x}")
 }
 
 fn method_not_allowed(allow: &str) -> HttpResponse {
@@ -2230,6 +2304,37 @@ mod tests {
         let resp = gw.handle(&chat_request("m1"), &r, &transport, &secrets);
         assert_eq!(resp.status, 200);
         assert_eq!(resp.header("x-umr-attempts"), Some("2"));
+    }
+
+    #[test]
+    fn chat_429_error_includes_upstream_message_and_does_not_open_breaker() {
+        let r = single_registry();
+        let limited = || {
+            Ok(UpstreamResponse {
+                status: 429,
+                body: r#"{"error":{"message":"Free usage limit reached"}}"#.to_string(),
+                headers: vec![],
+            })
+        };
+        let transport = FakeTransport::new(vec![limited(), limited()]);
+        let secrets = InMemorySecretStore::new();
+        // threshold 1: if 429 tripped the breaker the second call would be 503 / 0 attempts.
+        let mut gw = Gateway::with_breaker(CircuitBreaker::new(1, Duration::from_secs(60)));
+        let first = gw.handle(&chat_request("m1"), &r, &transport, &secrets);
+        assert_eq!(first.status, 502);
+        assert_eq!(first.header("x-umr-attempts"), Some("1"));
+        let v = body_json(&first);
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("Free usage limit reached"),
+            "upstream message should be surfaced: {msg}"
+        );
+        assert!(msg.contains("429"), "status should be in message: {msg}");
+
+        let second = gw.handle(&chat_request("m1"), &r, &transport, &secrets);
+        assert_eq!(second.status, 502);
+        assert_eq!(second.header("x-umr-attempts"), Some("1"));
+        assert_eq!(transport.calls().len(), 2);
     }
 
     #[test]

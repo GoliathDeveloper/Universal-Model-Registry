@@ -208,6 +208,48 @@ pub(crate) fn opencode_to_agent_providers(
         .collect()
 }
 
+/// Built-in endpoint + environment credential for provider ids the agents
+/// resolve internally when the user's config omits them.
+///
+/// OpenCode and Pi both ship a built-in `openrouter` provider
+/// (`https://openrouter.ai/api/v1`, key read from `OPENROUTER_API_KEY`), so a
+/// config entry that only lists models is still fully importable once these
+/// defaults are applied.
+fn known_provider_default(id: &str) -> Option<(&'static str, &'static str)> {
+    match id {
+        "openrouter" => Some(("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY")),
+        _ => None,
+    }
+}
+
+/// Fill missing endpoint / credential for provider ids that resolve from the
+/// agent's built-in provider table (currently OpenRouter). Values present in
+/// the config always win; blank values count as missing.
+///
+/// Call this once on the converted [`AgentProvider`] list so the provider
+/// becomes importable (not flagged as "no endpoint and no credential").
+pub(crate) fn fill_known_provider_defaults(providers: &mut [AgentProvider]) {
+    for p in providers {
+        let Some((base_url, env_var)) = known_provider_default(&p.id) else {
+            continue;
+        };
+        let has_endpoint = p.base_url.as_deref().is_some_and(|s| !s.trim().is_empty());
+        if !has_endpoint {
+            p.base_url = Some(base_url.to_string());
+        }
+        let has_credential = match &p.credential {
+            CredentialExpression::None => false,
+            CredentialExpression::Literal(s) => !s.trim().is_empty(),
+            CredentialExpression::EnvRef(s) | CredentialExpression::EnvVarName(s) => {
+                !s.trim().is_empty()
+            }
+        };
+        if !has_credential {
+            p.credential = CredentialExpression::EnvRef(env_var.to_string());
+        }
+    }
+}
+
 /// Translate an OpenCode `api_key` into a [`CredentialExpression`].
 pub(crate) fn opencode_credential_to_expression(raw: Option<&str>) -> CredentialExpression {
     match raw {

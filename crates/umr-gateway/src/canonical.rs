@@ -72,12 +72,60 @@ fn function_type() -> String {
     "function".to_string()
 }
 
+/// Deserialize a message `content` field that may be a plain string, `null`,
+/// or an array of OpenAI content parts (e.g. `[{ "type": "text", "text": "…" }]`).
+///
+/// The canonical request stores text; array parts are flattened to their text
+/// (part text joined with newlines; non-text parts ignored).
+fn deserialize_content<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s),
+        Some(serde_json::Value::Array(parts)) => {
+            let mut text = String::new();
+            let mut push = |s: &str| {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(s);
+            };
+            for part in parts {
+                match part {
+                    serde_json::Value::String(s) => push(&s),
+                    serde_json::Value::Object(map)
+                        if map.get("type").and_then(serde_json::Value::as_str) == Some("text") =>
+                    {
+                        if let Some(t) = map.get("text").and_then(serde_json::Value::as_str) {
+                            push(t);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some(text)
+        }
+        Some(other) => {
+            return Err(serde::de::Error::custom(format!(
+                "unsupported message content: {other}"
+            )))
+        }
+    })
+}
+
 /// One chat message in the canonical request/response.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Message {
     #[serde(default)]
     pub role: Role,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_content",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub content: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
@@ -324,6 +372,23 @@ pub struct ChatResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn message_content_accepts_array_of_text_parts() {
+        let json = serde_json::json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "hello"},
+                    {"type": "text", "text": "world"}
+                ]}
+            ]
+        });
+        let req: ChatRequest = serde_json::from_value(json).expect("parse");
+        assert_eq!(req.messages[0].content.as_deref(), Some("sys"));
+        assert_eq!(req.messages[1].content.as_deref(), Some("hello\nworld"));
+    }
 
     #[test]
     fn canonical_request_round_trips_openai_shape() {

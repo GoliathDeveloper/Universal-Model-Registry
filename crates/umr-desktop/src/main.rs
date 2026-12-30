@@ -327,7 +327,7 @@ fn start_loopback_api(registry: PathBuf, port: u16) -> (String, u16) {
         }
     };
 
-    let api = Arc::new(Api::new(registry));
+    let api = Arc::new(Api::new(registry).with_secrets_backend(umr_api::platform_secret_backend()));
     std::thread::Builder::new()
         .name("umr-api-loopback".to_string())
         .spawn(move || {

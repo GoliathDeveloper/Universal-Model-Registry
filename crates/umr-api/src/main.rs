@@ -74,7 +74,7 @@ fn main() {
         }
     };
 
-    let api = Arc::new(Api::new(registry));
+    let api = Arc::new(Api::new(registry).with_secrets_backend(umr_api::platform_secret_backend()));
     println!(
         "umr api listening on {}",
         display_url(&args.host, args.port)

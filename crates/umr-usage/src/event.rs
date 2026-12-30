@@ -44,9 +44,12 @@ impl BillingSource {
     pub fn parse_str(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "pay_as_you_go" | "payg" | "pay-as-you-go" => Some(BillingSource::PayAsYouGo),
-            "subscription_allowance" | "allowance" | "subscription" => {
-                Some(BillingSource::SubscriptionAllowance)
-            }
+            "subscription_allowance"
+            | "allowance"
+            | "subscription"
+            | "go"
+            | "opencode_go"
+            | "opencode-go" => Some(BillingSource::SubscriptionAllowance),
             "subscription_fixed" | "fixed" => Some(BillingSource::SubscriptionFixed),
             "free_tier" | "free" => Some(BillingSource::FreeTier),
             "byok" => Some(BillingSource::Byok),

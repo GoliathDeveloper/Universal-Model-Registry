@@ -204,6 +204,11 @@ fn is_openrouter_request(event: &CompletedRequest) -> bool {
     let Some(usage) = event.usage.as_ref() else {
         return false;
     };
+    // OpenCode's own billing block (`opencode.{billing_source,list_cost,allowance}`)
+    // also carries a top-level `cost` field — that is not OpenRouter metadata.
+    if usage.extra.contains_key("opencode") {
+        return false;
+    }
     // OpenRouter response usage markers preserved in `Usage.extra`. Only
     // OpenRouter documents numeric `usage.cost` with `cost_details`/`is_byok`
     // (other providers use separate metadata shapes).
@@ -335,7 +340,12 @@ fn classify(
         return Classification::default();
     }
 
-    let class = classify_response_metadata(metadata_for_classifier, None);
+    // OpenCode billing metadata (`opencode.{billing_source,list_cost,…}`) is in USD.
+    let currency_hint = metadata_for_classifier
+        .get("opencode")
+        .filter(|v| v.is_object())
+        .map(|_| "USD");
+    let class = classify_response_metadata(metadata_for_classifier, currency_hint);
     Classification {
         billing_source: class.billing_source,
         actual_cost_nanos: class.actual_cost_nanos,
@@ -930,6 +940,41 @@ mod tests {
         assert_eq!(ev.billing_source, BillingSource::PayAsYouGo);
         assert_eq!(ev.cost_provenance, CostProvenance::ProviderReportedActual);
         assert_eq!(ev.cost_confidence, CostConfidence::High);
+    }
+
+    #[test]
+    fn opencode_go_allowance_event_is_not_openrouter_payg() {
+        let (store, bridge) = bridge_with_store("2026-12-30T10:00:05Z");
+        let mut req = base_request();
+        req.provider = Some("opencode-go".to_string());
+        req.requested_model = "deepseek-v4.1-flash".to_string();
+        req.model_id = Some("deepseek-v4.1-flash".to_string());
+        req.generation_id = None;
+        req.usage = Some(usage_with(&[
+            ("cost", json!(0)),
+            (
+                "opencode",
+                json!({
+                    "allowance": 0.00002953,
+                    "billing_source": "go",
+                    "list_cost": 0.00004922,
+                    "tokens": {"cache_read": 256, "input": 211, "output": 28, "reasoning": 25}
+                }),
+            ),
+        ]));
+        bridge.record(&req);
+        let events = store.query_events(&UsageQuery::default()).unwrap();
+        assert_eq!(events.len(), 1);
+        let ev = &events[0];
+        assert_eq!(ev.billing_source, BillingSource::SubscriptionAllowance);
+        assert_eq!(ev.actual_cost_nanos, None);
+        assert_eq!(ev.estimated_cost_nanos, Some(49_220));
+        assert_eq!(ev.currency.as_deref(), Some("USD"));
+        assert_eq!(ev.cost_provenance, CostProvenance::CatalogEstimate);
+        assert!(
+            ev.allowance_consumption.is_some(),
+            "allowance consumption should be recorded from opencode metadata"
+        );
     }
 
     #[test]

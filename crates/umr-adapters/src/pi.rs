@@ -853,7 +853,7 @@ fn pi_config_to_agent_config(config: &PiConfig) -> ParsedAgentConfig {
             order.push(provider);
         }
     }
-    let providers = order
+    let mut providers: Vec<AgentProvider> = order
         .into_iter()
         .map(|provider| {
             let models = &groups[&provider];
@@ -870,6 +870,7 @@ fn pi_config_to_agent_config(config: &PiConfig) -> ParsedAgentConfig {
             }
         })
         .collect();
+    crate::import_adapter::fill_known_provider_defaults(&mut providers);
     ParsedAgentConfig {
         agent: AgentKind::Pi,
         config_path: String::new(),
@@ -1220,6 +1221,32 @@ mod tests {
         let mut ids: Vec<String> = proposal.providers.iter().map(|p| p.id.clone()).collect();
         ids.sort();
         assert_eq!(ids, vec!["llama-local", "openrouter"]);
+    }
+
+    #[test]
+    fn providers_map_openrouter_gets_builtin_defaults() {
+        let parsed = PiAdapter
+            .parse_config(PI_MAP_FIXTURE)
+            .expect("adapter parses map fixture");
+        let openrouter = parsed
+            .providers
+            .iter()
+            .find(|p| p.id == "openrouter")
+            .expect("openrouter provider");
+        assert_eq!(
+            openrouter.base_url.as_deref(),
+            Some("https://openrouter.ai/api/v1")
+        );
+        assert_eq!(
+            openrouter.credential,
+            crate::types::CredentialExpression::EnvRef("OPENROUTER_API_KEY".to_string())
+        );
+        let notes = PiAdapter.import_notes(&parsed);
+        assert!(
+            notes.unsupported.is_empty(),
+            "openrouter must not be unsupported: {:?}",
+            notes.unsupported
+        );
     }
 
     #[test]

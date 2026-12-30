@@ -9,6 +9,7 @@ pub mod aider;
 pub mod capability;
 pub mod claude;
 pub mod codex;
+pub mod defaults;
 pub mod drift;
 pub mod error;
 pub mod gemini;
@@ -29,6 +30,12 @@ pub use aider::{detect_aider, detect_aider_in, parse_aider_config, AiderAdapter}
 pub use capability::{AdapterCapabilities, CapabilityFlag};
 pub use claude::{detect_claude, detect_claude_in, parse_claude_config, ClaudeAdapter};
 pub use codex::{detect_codex, detect_codex_in, parse_codex_config, CodexAdapter};
+pub use defaults::{
+    apply_opencode_default_model, apply_pi_default_model, pi_settings_path,
+    refresh_opencode_models, refresh_pi_models, set_opencode_default_model,
+    set_opencode_provider_discovery, set_opencode_provider_models, set_pi_default_in_settings,
+    set_pi_provider_models,
+};
 pub use error::{AdapterError, AdapterResult};
 pub use gemini::{detect_gemini, detect_gemini_in, parse_gemini_config, GeminiAdapter};
 pub use import::{
