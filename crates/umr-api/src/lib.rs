@@ -651,6 +651,10 @@ impl Api {
                 require_method(method, "POST")?;
                 self.memory_import(req)
             }
+            "/api/v1/memory/migrate" => {
+                require_method(method, "POST")?;
+                self.memory_migrate(req)
+            }
             "/api/v1/memory/query" => {
                 require_method(method, "POST")?;
                 self.memory_query(req)
@@ -1679,7 +1683,7 @@ impl Api {
     fn update_settings(&self, req: &HttpRequest) -> Result<Value, ApiError> {
         let body = parse_json_body(req)?;
         require_confirm(&body)?;
-        const FIELDS: [&str; 9] = [
+        const FIELDS: [&str; 10] = [
             "default_profile",
             "auto_sync",
             "backup_before_sync",
@@ -1689,10 +1693,11 @@ impl Api {
             "save_logs_to_disk",
             "record_usage_history",
             "usage",
+            "arcadedb",
         ];
         if !FIELDS.iter().any(|field| body.get(*field).is_some()) {
             return Err(ApiError::bad_request(
-                "no settings fields supplied; expected at least one of: default_profile, auto_sync, backup_before_sync, background_discovery, default_generation, log_level, save_logs_to_disk, record_usage_history, usage",
+                "no settings fields supplied; expected at least one of: default_profile, auto_sync, backup_before_sync, background_discovery, default_generation, log_level, save_logs_to_disk, record_usage_history, usage, arcadedb",
             ));
         }
 
@@ -1714,6 +1719,7 @@ impl Api {
             "record_usage_history",
         )?;
         merge_usage_settings(&mut next.usage, &body)?;
+        merge_arcadedb_settings(&mut next.arcadedb, &body)?;
         match body.get("log_level") {
             None => {}
             Some(Value::String(level)) if umr_core::LOG_LEVELS.contains(&level.as_str()) => {
@@ -3742,6 +3748,19 @@ fn settings_json(reg: &Registry) -> Value {
             "import_agent_sessions": reg.settings.usage.import_agent_sessions,
             "capture_provider_cost_metadata": reg.settings.usage.capture_provider_cost_metadata,
         },
+        "arcadedb": {
+            "enabled": reg.settings.arcadedb.enabled,
+            "base_url": reg.settings.arcadedb.base_url,
+            "database": reg.settings.arcadedb.database,
+            "username": reg.settings.arcadedb.username,
+            "password_ref": reg.settings.arcadedb.password_ref.to_ref_string(),
+            "timeouts": {
+                "health_ms": reg.settings.arcadedb.timeouts.health_ms,
+                "query_ms": reg.settings.arcadedb.timeouts.query_ms,
+                "batch_ms": reg.settings.arcadedb.timeouts.batch_ms,
+            },
+            "max_connections": reg.settings.arcadedb.max_connections,
+        },
     })
 }
 
@@ -3789,6 +3808,129 @@ fn merge_usage_settings(
         }
         _ => Err(ApiError::bad_request(
             "field 'usage' must be an object or null",
+        )),
+    }
+}
+
+fn merge_arcadedb_settings(
+    target: &mut umr_core::registry::ArcadedbSettings,
+    body: &Value,
+) -> Result<(), ApiError> {
+    let Some(value) = body.get("arcadedb") else {
+        return Ok(());
+    };
+    match value {
+        Value::Null => {
+            *target = umr_core::registry::ArcadedbSettings::default();
+            Ok(())
+        }
+        Value::Object(obj) => {
+            let mut candidate = target.clone();
+            for (key, val) in obj {
+                match key.as_str() {
+                    "enabled" => {
+                        candidate.enabled = val.as_bool().ok_or_else(|| {
+                            ApiError::bad_request("field 'arcadedb.enabled' must be a boolean")
+                        })?;
+                    }
+                    "base_url" => {
+                        candidate.base_url = val
+                            .as_str()
+                            .ok_or_else(|| {
+                                ApiError::bad_request("field 'arcadedb.base_url' must be a string")
+                            })?
+                            .to_string();
+                    }
+                    "database" => {
+                        candidate.database = val
+                            .as_str()
+                            .ok_or_else(|| {
+                                ApiError::bad_request("field 'arcadedb.database' must be a string")
+                            })?
+                            .to_string();
+                    }
+                    "username" => {
+                        candidate.username = val
+                            .as_str()
+                            .ok_or_else(|| {
+                                ApiError::bad_request("field 'arcadedb.username' must be a string")
+                            })?
+                            .to_string();
+                    }
+                    "password_ref" => {
+                        let raw = val.as_str().ok_or_else(|| {
+                            ApiError::bad_request(
+                                "field 'arcadedb.password_ref' must be a SecretRef string",
+                            )
+                        })?;
+                        candidate.password_ref =
+                            umr_core::secret::parse_secret_ref(raw).ok_or_else(|| {
+                                ApiError::bad_request(
+                                    "field 'arcadedb.password_ref' must be a SecretRef (`keychain:key` or `environment:VAR`)",
+                                )
+                            })?;
+                    }
+                    "timeouts" => {
+                        let Some(tobj) = val.as_object() else {
+                            return Err(ApiError::bad_request(
+                                "field 'arcadedb.timeouts' must be an object",
+                            ));
+                        };
+                        for (tkey, tval) in tobj {
+                            let n = tval.as_u64().ok_or_else(|| {
+                                ApiError::bad_request(format!(
+                                    "field 'arcadedb.timeouts.{tkey}' must be a non-negative integer"
+                                ))
+                            })?;
+                            if n > u32::MAX as u64 {
+                                return Err(ApiError::bad_request(format!(
+                                    "field 'arcadedb.timeouts.{tkey}' is too large"
+                                )));
+                            }
+                            match tkey.as_str() {
+                                "health_ms" => candidate.timeouts.health_ms = n as u32,
+                                "query_ms" => candidate.timeouts.query_ms = n as u32,
+                                "batch_ms" => candidate.timeouts.batch_ms = n as u32,
+                                other => {
+                                    return Err(ApiError::bad_request(format!(
+                                        "unknown field 'arcadedb.timeouts.{other}'"
+                                    )))
+                                }
+                            }
+                        }
+                    }
+                    "max_connections" => {
+                        let n = val.as_u64().ok_or_else(|| {
+                            ApiError::bad_request(
+                                "field 'arcadedb.max_connections' must be an integer",
+                            )
+                        })?;
+                        if n > u32::MAX as u64 {
+                            return Err(ApiError::bad_request(
+                                "field 'arcadedb.max_connections' is too large",
+                            ));
+                        }
+                        candidate.max_connections = n as u32;
+                    }
+                    other => {
+                        return Err(ApiError::bad_request(format!(
+                            "unknown field 'arcadedb.{other}'; literal credentials are not accepted"
+                        )))
+                    }
+                }
+            }
+            let problems = candidate.validate();
+            if !problems.is_empty() {
+                return Err(ApiError::bad_request(format!(
+                    "invalid arcadedb settings: {}",
+                    problems.join("; ")
+                )));
+            }
+            *target = candidate;
+            Ok(())
+        }
+        _ => Err(ApiError::bad_request(
+            "field 'arcadedb' must be an object or null",
         )),
     }
 }
@@ -7450,6 +7592,52 @@ mod tests {
             json!({"query": "hi", "limit": 0}),
         );
         assert_eq!(resp.status, 400);
+
+        let resp = post(&api, "/api/v1/memory/migrate", json!({}));
+        assert_eq!(resp.status, 400);
+        assert_eq!(body_json(&resp)["error"]["type"], "confirmation_required");
+        let resp = post(&api, "/api/v1/memory/migrate", json!({"confirm": true}));
+        assert_eq!(resp.status, 409);
+        assert_eq!(body_json(&resp)["error"]["type"], "arcadedb_disabled");
+
+        let resp = put(
+            &api,
+            "/api/v1/settings",
+            json!({"confirm": true, "arcadedb": {"password": "literal"}}),
+        );
+        assert_eq!(resp.status, 400);
+        let resp = put(
+            &api,
+            "/api/v1/settings",
+            json!({"confirm": true, "arcadedb": {"enabled": true, "base_url": "http://192.168.1.2:2480"}}),
+        );
+        assert_eq!(resp.status, 400);
+        let resp = put(
+            &api,
+            "/api/v1/settings",
+            json!({
+                "confirm": true,
+                "arcadedb": {
+                    "enabled": false,
+                    "base_url": "http://127.0.0.1:2480",
+                    "database": "umr_experience",
+                    "username": "root",
+                    "password_ref": "keychain:umr/arcadedb",
+                    "timeouts": {"health_ms": 2000, "query_ms": 250, "batch_ms": 30000},
+                    "max_connections": 4
+                }
+            }),
+        );
+        assert_eq!(resp.status, 200, "{}", resp.body_string());
+        let settings = body_json(&get(&api, "/api/v1/settings"));
+        assert_eq!(
+            settings["settings"]["arcadedb"]["database"],
+            "umr_experience"
+        );
+        assert_eq!(
+            settings["settings"]["arcadedb"]["password_ref"],
+            "keychain:umr/arcadedb"
+        );
     }
 
     #[test]

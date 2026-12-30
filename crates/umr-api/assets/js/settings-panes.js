@@ -274,6 +274,8 @@ function renderGatewayPane() {
   if (a && a.message) {
     arcadeRows += settingsRow("Message", "Status detail", '<span class="settings-row-value">' + esc(a.message) + "</span>");
   }
+  arcadeRows += settingsRow("Management", "Configure connection, migrate, import, query",
+    '<button id="open-arcadedb-btn" class="btn btn-sm">Manage ArcadeDB</button>');
   html += settingsSection("ArcadeDB memory backend", arcadeRows);
 
   html += settingsSection("Endpoint URLs",

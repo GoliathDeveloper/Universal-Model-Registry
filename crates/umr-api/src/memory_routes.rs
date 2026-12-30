@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 use umr_memory::{
-    check_status, import_paths, looks_unredacted_log, query_memory, ImportOptions, MemoryError,
+    check_status, import_paths, looks_unredacted_log, migrate, query_memory, ImportOptions,
+    MemoryError,
 };
 
 use crate::{parse_json_body, require_confirm, Api, ApiError, HttpRequest};
@@ -18,6 +19,22 @@ impl Api {
         let report = check_status(&reg.settings.arcadedb, self.secrets_backend.as_ref());
         serde_json::to_value(&report)
             .map_err(|e| ApiError::internal(format!("failed to serialize status: {e}")))
+    }
+
+    /// `POST /api/v1/memory/migrate` — confirm-gated schema bootstrap.
+    pub(crate) fn memory_migrate(&self, req: &HttpRequest) -> Result<Value, ApiError> {
+        let body = parse_json_body(req)?;
+        require_confirm(&body)?;
+        let create_db = optional_bool(&body, "create_db")?.unwrap_or(false);
+        let reg = self.load_or_new()?;
+        let report = migrate(
+            &reg.settings.arcadedb,
+            self.secrets_backend.as_ref(),
+            create_db,
+        )
+        .map_err(map_memory_error)?;
+        serde_json::to_value(&report)
+            .map_err(|e| ApiError::internal(format!("failed to serialize migration report: {e}")))
     }
 
     /// `POST /api/v1/memory/import` — confirm-gated import of files.

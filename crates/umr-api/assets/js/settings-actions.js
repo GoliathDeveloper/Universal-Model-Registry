@@ -92,6 +92,12 @@ function wireSettingsPane(pane) {
       showTab("gateway");
     });
   }
+  const arcadeBtn = pane.querySelector("#open-arcadedb-btn");
+  if (arcadeBtn) {
+    arcadeBtn.addEventListener("click", function () {
+      showTab("gateway");
+    });
+  }
 
   const openRouterUsageBtn = pane.querySelector("#openrouter-open-usage-btn");
   if (openRouterUsageBtn) {
