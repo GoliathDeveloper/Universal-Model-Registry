@@ -66,9 +66,10 @@ pub use least_loaded::LeastLoaded;
 pub use resolver::{resolve_candidates, Candidate};
 pub use router::{RoundRobin, Router, SelectionError};
 pub use server::{
-    parse_http_request, serve, serve_with_sink, spawn, spawn_with_sink, write_http_response,
-    write_stream_response, Gateway, GatewayHandle, GatewayResponse, HttpParseError, HttpRequest,
-    HttpResponse, MAX_BODY_BYTES,
+    parse_http_request, serve, serve_with_auth, serve_with_sink, serve_with_sink_and_auth, spawn,
+    spawn_with_auth, spawn_with_sink, spawn_with_sink_and_auth, write_http_response,
+    write_stream_response, Gateway, GatewayHandle, GatewayRemoteAuth, GatewayResponse,
+    HttpParseError, HttpRequest, HttpResponse, MAX_BODY_BYTES,
 };
 pub use target::{auth_headers, effective_endpoint, effective_protocol, route_url, AuthHeader};
 pub use transport::{

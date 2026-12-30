@@ -14,9 +14,17 @@ if (settingsWindowMode && document.body) {
 // -- API helper -----------------------------------------------------------
 async function api(path, options) {
   const opts = Object.assign({}, options || {});
+  opts.headers = Object.assign({}, opts.headers || {});
+  // Optional remote-access token stored in this browser (Settings → Remote access).
+  try {
+    const token = window.localStorage.getItem("umr_api_token");
+    if (token && !opts.headers.Authorization) {
+      opts.headers.Authorization = "Bearer " + token;
+    }
+  } catch (_) {}
   if (opts.body !== undefined) {
     opts.method = opts.method || "POST";
-    opts.headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
+    opts.headers["Content-Type"] = opts.headers["Content-Type"] || "application/json";
     opts.body = JSON.stringify(opts.body);
   }
   const res = await fetch(path, opts);

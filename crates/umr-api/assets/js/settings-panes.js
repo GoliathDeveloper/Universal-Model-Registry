@@ -1,5 +1,6 @@
 import { api, badge, errHtml, esc, field, settingsWindowMode } from "./core.js";
 import { renderUsageSettingsPane } from "./usage-settings.js";
+import { renderRemoteAccessPane } from "./remote-access.js";
 import { renderOpenRouterPane } from "./openrouter-actions.js";
 import { wireSettingsPane } from "./settings-actions.js";
 import { SETTINGS_CATEGORIES, settingsCounts, settingsGatewayInfo, settingsPathDirname, settingsRegistryPath, settingsRow, settingsSection, settingsState, settingsValueHtml, switchControl } from "./settings-core.js";
@@ -403,6 +404,7 @@ function renderPaneForCategory(id) {
     case "backups": return renderBackupsPane();
     case "usage": return renderUsageSettingsPane();
     case "openrouter": return renderOpenRouterPane();
+    case "remote": return renderRemoteAccessPane();
     case "about": return renderAboutPane();
     case "general":
     default:

@@ -125,8 +125,9 @@ mod tests {
         let r = three_candidate_registry();
         let cands: Vec<Candidate> = r
             .deployments
-            .values()
-            .map(|d| Candidate {
+            .iter()
+            .map(|(k, d)| Candidate {
+                key: k.clone(),
                 deployment: d.clone(),
                 provider: r.providers[&d.provider].clone(),
             })
@@ -148,8 +149,9 @@ mod tests {
         let r = three_candidate_registry();
         let cands: Vec<Candidate> = r
             .deployments
-            .values()
-            .map(|d| Candidate {
+            .iter()
+            .map(|(k, d)| Candidate {
+                key: k.clone(),
                 deployment: d.clone(),
                 provider: r.providers[&d.provider].clone(),
             })
@@ -174,8 +176,9 @@ mod tests {
         let r = three_candidate_registry();
         let cands: Vec<Candidate> = r
             .deployments
-            .values()
-            .map(|d| Candidate {
+            .iter()
+            .map(|(k, d)| Candidate {
+                key: k.clone(),
                 deployment: d.clone(),
                 provider: r.providers[&d.provider].clone(),
             })

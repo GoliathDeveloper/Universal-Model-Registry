@@ -10,6 +10,8 @@ use umr_core::tristate::TriState;
 /// the `Provider` that serves it.
 #[derive(Debug, Clone)]
 pub struct Candidate {
+    /// Registry key of the deployment (`deployments.<key>`).
+    pub key: String,
     /// The deployment being considered.
     pub deployment: Deployment,
     /// The provider backing the deployment.
@@ -61,7 +63,7 @@ pub fn resolve_candidates(
                 .map(|m| m.enabled)
                 .unwrap_or(true)
         })
-        .filter_map(|(_, d)| {
+        .filter_map(|(key, d)| {
             // Join to the provider; unknown references cannot form a candidate.
             let provider = registry.providers.get(&d.provider)?;
             // Skip providers that are disabled.
@@ -73,6 +75,7 @@ pub fn resolve_candidates(
                 return None;
             }
             Some(Candidate {
+                key: key.clone(),
                 deployment: d.clone(),
                 provider: provider.clone(),
             })

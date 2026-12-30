@@ -31,7 +31,9 @@ async function showSettings() {
     api("/api/v1/desktop/preferences"),
     api("/api/v1/gateway/status"),
     api("/api/v1/profiles"),
-    orFetchStatus()
+    orFetchStatus(),
+    api("/api/v1/remote-keys"),
+    api("/api/v1/deployments")
   ]);
   if (appState.tab !== "settings") return;
 
@@ -93,6 +95,20 @@ async function showSettings() {
   } else if (orRes) {
     settingsState.openrouterStatus = settingsState.openrouterStatus || null;
     settingsState.openrouterError = orRes.reason;
+  }
+
+  const rkRes = results[6];
+  if (rkRes && rkRes.status === "fulfilled") {
+    settingsState.remoteKeys = rkRes.value || { keys: [] };
+    settingsState.remoteKeysError = null;
+  } else if (rkRes) {
+    settingsState.remoteKeys = null;
+    settingsState.remoteKeysError = rkRes.reason;
+  }
+
+  const depRes = results[7];
+  if (depRes && depRes.status === "fulfilled") {
+    settingsState.deployments = (depRes.value && depRes.value.deployments) || [];
   }
 
   settingsState.paneNotice = null;

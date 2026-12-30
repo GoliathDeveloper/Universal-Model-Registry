@@ -30,6 +30,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -39,6 +40,7 @@ use serde_json::{json, Value};
 
 use umr_core::provider::{Authentication, ProviderKind};
 use umr_core::registry::Registry;
+use umr_secrets::remote_keys::{self, KeyScope};
 use umr_secrets::{resolve_secret, SecretStoreBackend};
 
 use crate::canonical::ChatRequest;
@@ -465,6 +467,28 @@ pub fn write_http_response(writer: &mut impl Write, response: &HttpResponse) -> 
 /// Inference-gateway request handler: holds the ephemeral per-provider circuit
 /// breaker, per-model round-robin counters, in-memory usage stats and an
 /// optional completed-request [`UsageSink`]. Never persists anything itself.
+/// Remote-access auth configuration for the gateway.
+#[derive(Clone, Debug)]
+pub struct GatewayRemoteAuth {
+    /// Path of the remote-access key store (`remote-keys.json`).
+    pub keys_path: PathBuf,
+    /// Require a valid bearer token on every request (non-loopback binds).
+    pub required: bool,
+}
+
+/// Access grant resolved for one request (unrestricted when auth is inactive).
+#[derive(Clone, Debug, Default)]
+struct RequestGrant {
+    /// Allowed deployment keys (`None` = all deployments).
+    allowed: Option<Vec<String>>,
+}
+
+impl RequestGrant {
+    fn unrestricted() -> Self {
+        Self::default()
+    }
+}
+
 pub struct Gateway {
     breaker: CircuitBreaker,
     rr: HashMap<String, usize>,
@@ -474,6 +498,8 @@ pub struct Gateway {
     usage: Arc<Mutex<UsageStats>>,
     /// Optional completed-request sink (defaults to [`NoopSink`]).
     sink: Arc<dyn UsageSink>,
+    /// Optional remote-access auth (bearer tokens + deployment allow-lists).
+    remote_auth: Option<GatewayRemoteAuth>,
 }
 
 impl std::fmt::Debug for Gateway {
@@ -514,7 +540,85 @@ impl Gateway {
             rr: HashMap::new(),
             usage: Arc::new(Mutex::new(UsageStats::default())),
             sink,
+            remote_auth: None,
         }
+    }
+
+    /// Configure remote-access auth (bearer tokens required when `required`).
+    pub fn with_remote_auth(mut self, auth: GatewayRemoteAuth) -> Self {
+        self.remote_auth = Some(auth);
+        self
+    }
+
+    /// Set/clear remote-access auth on an existing gateway.
+    pub fn set_remote_auth(&mut self, auth: Option<GatewayRemoteAuth>) {
+        self.remote_auth = auth;
+    }
+
+    /// Reject a request whose `Host` names a foreign domain (DNS rebinding), or
+    /// whose mutating `Origin` is a foreign web origin (CSRF).
+    fn request_rejected(&self, req: &HttpRequest) -> Option<HttpResponse> {
+        if let Some(host) = header_value(req, "host") {
+            if !remote_keys::host_header_allowed(host) {
+                return Some(HttpResponse::error(
+                    403,
+                    "host header not allowed",
+                    "permission_error",
+                ));
+            }
+        }
+        if !matches!(
+            req.method.to_ascii_uppercase().as_str(),
+            "GET" | "HEAD" | "OPTIONS"
+        ) {
+            if let Some(origin) = header_value(req, "origin") {
+                if !remote_keys::origin_header_allowed(origin) {
+                    return Some(HttpResponse::error(
+                        403,
+                        "origin not allowed",
+                        "permission_error",
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolve the request's auth grant. Unrestricted when remote auth is not
+    /// active; otherwise requires a valid bearer token from the key store.
+    fn authorize(&self, req: &HttpRequest) -> Result<RequestGrant, HttpResponse> {
+        let Some(auth) = &self.remote_auth else {
+            return Ok(RequestGrant::unrestricted());
+        };
+        if !auth.required {
+            return Ok(RequestGrant::unrestricted());
+        }
+        let unauthorized = || {
+            HttpResponse::error(
+                401,
+                "missing or invalid API key (send Authorization: Bearer <token>)",
+                "authentication_error",
+            )
+        };
+        let Some(token) = bearer_token(req) else {
+            return Err(unauthorized());
+        };
+        let Some(record) = remote_keys::authenticate_at(&auth.keys_path, &token) else {
+            return Err(unauthorized());
+        };
+        let path = req.path.split('?').next().unwrap_or(req.path.as_str());
+        if record.scope == KeyScope::Gateway
+            && !(path == "/v1/models" || path == "/v1/chat/completions")
+        {
+            return Err(HttpResponse::error(
+                403,
+                "this API key is scoped to inference endpoints (/v1/models, /v1/chat/completions)",
+                "permission_error",
+            ));
+        }
+        Ok(RequestGrant {
+            allowed: record.allow.clone(),
+        })
     }
 
     /// Gateway with the default circuit breaker and a completed-request sink.
@@ -566,18 +670,27 @@ impl Gateway {
         transport: &dyn ChatTransport,
         secrets: &dyn SecretStoreBackend,
     ) -> GatewayResponse {
+        if let Some(rejection) = self.request_rejected(req) {
+            return rejection.into();
+        }
+        let grant = match self.authorize(req) {
+            Ok(grant) => grant,
+            Err(rejection) => return rejection.into(),
+        };
+        let allowed: Option<Vec<String>> = grant.allowed.clone();
+        let allowed = allowed.as_deref();
         let path = req.path.split('?').next().unwrap_or(req.path.as_str());
         match path {
             "/v1/models" => {
                 if req.method.eq_ignore_ascii_case("GET") {
-                    self.handle_models(registry).into()
+                    self.handle_models(registry, allowed).into()
                 } else {
                     method_not_allowed("GET").into()
                 }
             }
             "/v1/chat/completions" => {
                 if req.method.eq_ignore_ascii_case("POST") {
-                    self.handle_chat(req, registry, transport, secrets, Instant::now())
+                    self.handle_chat(req, registry, transport, secrets, Instant::now(), allowed)
                 } else {
                     method_not_allowed("POST").into()
                 }
@@ -605,9 +718,14 @@ impl Gateway {
         }
     }
 
-    fn handle_models(&self, registry: &Registry) -> HttpResponse {
+    fn handle_models(&self, registry: &Registry, allowed: Option<&[String]>) -> HttpResponse {
         let mut data: Vec<Value> = Vec::new();
-        for deployment in registry.deployments.values() {
+        for (key, deployment) in registry.deployments.iter() {
+            if let Some(list) = allowed {
+                if !list.iter().any(|a| a == key) {
+                    continue;
+                }
+            }
             if !deployment.available {
                 continue;
             }
@@ -642,6 +760,7 @@ impl Gateway {
         transport: &dyn ChatTransport,
         secrets: &dyn SecretStoreBackend,
         now: Instant,
+        allowed: Option<&[String]>,
     ) -> GatewayResponse {
         let mut chat_req: ChatRequest = match serde_json::from_slice(&req.body) {
             Ok(r) => r,
@@ -691,7 +810,19 @@ impl Gateway {
                 error: None,
             }
         };
-        let candidates = resolve_candidates(&chat_req.model, registry, streaming);
+        let mut candidates = resolve_candidates(&chat_req.model, registry, streaming);
+        if let Some(list) = allowed {
+            let before = candidates.len();
+            candidates.retain(|cand| list.iter().any(|a| a == &cand.key));
+            if before > 0 && candidates.is_empty() {
+                return HttpResponse::error(
+                    403,
+                    format!("model {} is not allowed for this API key", chat_req.model),
+                    "permission_error",
+                )
+                .into();
+            }
+        }
         if candidates.is_empty() {
             let message = format!("no deployment for {}", chat_req.model);
             record_upstream_error(
@@ -1177,6 +1308,29 @@ fn opencode_session_id() -> String {
     format!("umr-{t:x}-{n:x}")
 }
 
+/// Case-insensitive header lookup on an [`HttpRequest`].
+fn header_value<'a>(req: &'a HttpRequest, name: &str) -> Option<&'a str> {
+    req.headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+/// Extract the bearer token from `Authorization: Bearer <token>`.
+fn bearer_token(req: &HttpRequest) -> Option<String> {
+    let raw = header_value(req, "authorization")?.trim();
+    let (scheme, rest) = raw.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = rest.trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
 fn method_not_allowed(allow: &str) -> HttpResponse {
     HttpResponse::error(405, "method not allowed", "invalid_request_error")
         .with_header("Allow", allow)
@@ -1250,10 +1404,43 @@ pub fn serve_with_sink(
     secrets: Arc<dyn SecretStoreBackend>,
     sink: Arc<dyn UsageSink>,
 ) -> io::Result<()> {
+    serve_with_sink_and_auth(listener, registry, transport, secrets, sink, None)
+}
+
+/// Like [`serve_with_sink`], but with optional remote-access auth
+/// (bearer tokens + per-key deployment allow-lists).
+pub fn serve_with_sink_and_auth(
+    listener: TcpListener,
+    registry: Registry,
+    transport: Arc<dyn ChatTransport>,
+    secrets: Arc<dyn SecretStoreBackend>,
+    sink: Arc<dyn UsageSink>,
+    auth: Option<GatewayRemoteAuth>,
+) -> io::Result<()> {
     // A never-set stop flag keeps `serve_with_sink` running until an accept error.
     let stop = Arc::new(AtomicBool::new(false));
-    let gateway = Arc::new(Mutex::new(Gateway::with_sink(sink)));
+    let mut gateway = Gateway::with_sink(sink);
+    gateway.set_remote_auth(auth);
+    let gateway = Arc::new(Mutex::new(gateway));
     accept_loop(listener, &stop, registry, transport, secrets, gateway)
+}
+
+/// Like [`serve`], but with optional remote-access auth.
+pub fn serve_with_auth(
+    listener: TcpListener,
+    registry: Registry,
+    transport: Arc<dyn ChatTransport>,
+    secrets: Arc<dyn SecretStoreBackend>,
+    auth: Option<GatewayRemoteAuth>,
+) -> io::Result<()> {
+    serve_with_sink_and_auth(
+        listener,
+        registry,
+        transport,
+        secrets,
+        Arc::new(NoopSink),
+        auth,
+    )
 }
 
 /// Handle to a gateway server started with [`spawn`].
@@ -1363,11 +1550,24 @@ pub fn spawn_with_sink(
     secrets: Arc<dyn SecretStoreBackend>,
     sink: Arc<dyn UsageSink>,
 ) -> io::Result<GatewayHandle> {
+    spawn_with_sink_and_auth(listener, registry, transport, secrets, sink, None)
+}
+
+/// Like [`spawn_with_sink`], but with optional remote-access auth.
+pub fn spawn_with_sink_and_auth(
+    listener: TcpListener,
+    registry: Registry,
+    transport: Arc<dyn ChatTransport>,
+    secrets: Arc<dyn SecretStoreBackend>,
+    sink: Arc<dyn UsageSink>,
+    auth: Option<GatewayRemoteAuth>,
+) -> io::Result<GatewayHandle> {
     let addr = listener.local_addr()?;
     listener.set_nonblocking(true)?;
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);
-    let gateway = Gateway::with_sink(sink);
+    let mut gateway = Gateway::with_sink(sink);
+    gateway.set_remote_auth(auth);
     let usage = Arc::clone(&gateway.usage);
     let gateway = Arc::new(Mutex::new(gateway));
     let join = std::thread::Builder::new()
@@ -1388,6 +1588,24 @@ pub fn spawn_with_sink(
         join: Some(join),
         usage,
     })
+}
+
+/// Like [`spawn`], but with optional remote-access auth.
+pub fn spawn_with_auth(
+    listener: TcpListener,
+    registry: Registry,
+    transport: Arc<dyn ChatTransport>,
+    secrets: Arc<dyn SecretStoreBackend>,
+    auth: Option<GatewayRemoteAuth>,
+) -> io::Result<GatewayHandle> {
+    spawn_with_sink_and_auth(
+        listener,
+        registry,
+        transport,
+        secrets,
+        Arc::new(NoopSink),
+        auth,
+    )
 }
 
 fn accept_loop(
@@ -2335,6 +2553,121 @@ mod tests {
         assert_eq!(second.status, 502);
         assert_eq!(second.header("x-umr-attempts"), Some("1"));
         assert_eq!(transport.calls().len(), 2);
+    }
+
+    #[test]
+    fn remote_auth_requires_token_and_respects_scope_and_allowlist() {
+        let dir = std::env::temp_dir().join(format!("umr-gw-auth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let keys_path = dir.join("remote-keys.json");
+        let mut store = umr_secrets::remote_keys::RemoteKeyStore::default();
+        let gw_scoped = store.create(
+            "laptop",
+            umr_secrets::remote_keys::KeyScope::Gateway,
+            Some(vec!["d1".into()]),
+        );
+        let gw_denied = store.create(
+            "locked",
+            umr_secrets::remote_keys::KeyScope::Gateway,
+            Some(vec!["other".into()]),
+        );
+        let admin = store.create("admin", umr_secrets::remote_keys::KeyScope::Admin, None);
+        store.save(&keys_path).unwrap();
+
+        let r = single_registry();
+        let transport = FakeTransport::new(vec![
+            ok_response(&openai_body()),
+            ok_response(&openai_body()),
+        ]);
+        let secrets = InMemorySecretStore::new();
+        let auth = GatewayRemoteAuth {
+            keys_path: keys_path.clone(),
+            required: true,
+        };
+        let mut gw = Gateway::new().with_remote_auth(auth);
+
+        // no token -> 401
+        let resp = gw.handle(&chat_request("m1"), &r, &transport, &secrets);
+        assert_eq!(resp.status, 401);
+
+        // invalid token -> 401
+        let mut req = get_models();
+        req.headers
+            .push(("Authorization".into(), "Bearer nonsense".into()));
+        assert_eq!(gw.handle(&req, &r, &transport, &secrets).status, 401);
+
+        // gateway key scoped to d1 sees only d1 in /v1/models
+        let mut req = get_models();
+        req.headers.push((
+            "Authorization".into(),
+            format!("Bearer {}", gw_scoped.token),
+        ));
+        let resp = gw.handle(&req, &r, &transport, &secrets);
+        assert_eq!(resp.status, 200);
+        let v = body_json(&resp);
+        assert_eq!(v["data"].as_array().unwrap().len(), 1);
+
+        // chat allowed for d1
+        let mut req = chat_request("m1");
+        req.headers.push((
+            "Authorization".into(),
+            format!("Bearer {}", gw_scoped.token),
+        ));
+        let resp = gw.handle(&req, &r, &transport, &secrets);
+        assert_eq!(resp.status, 200);
+
+        // gateway-scoped key cannot read /v1/usage
+        let mut req = get_usage();
+        req.headers.push((
+            "Authorization".into(),
+            format!("Bearer {}", gw_scoped.token),
+        ));
+        assert_eq!(gw.handle(&req, &r, &transport, &secrets).status, 403);
+
+        // allow-list excluding d1 -> chat 403
+        let mut req = chat_request("m1");
+        req.headers.push((
+            "Authorization".into(),
+            format!("Bearer {}", gw_denied.token),
+        ));
+        assert_eq!(gw.handle(&req, &r, &transport, &secrets).status, 403);
+
+        // admin key can read /v1/usage
+        let mut req = get_usage();
+        req.headers
+            .push(("Authorization".into(), format!("Bearer {}", admin.token)));
+        assert_eq!(gw.handle(&req, &r, &transport, &secrets).status, 200);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_and_origin_headers_are_checked() {
+        let r = single_registry();
+        let transport = FakeTransport::new(vec![ok_response(&openai_body())]);
+        let secrets = InMemorySecretStore::new();
+        let mut gw = Gateway::new();
+
+        let mut req = get_models();
+        req.headers.push(("Host".into(), "evil.example.com".into()));
+        assert_eq!(gw.handle(&req, &r, &transport, &secrets).status, 403);
+
+        let mut req = chat_request("m1");
+        req.headers
+            .push(("Origin".into(), "https://evil.example.com".into()));
+        assert_eq!(gw.handle(&req, &r, &transport, &secrets).status, 403);
+
+        // loopback origin is allowed
+        let mut req = chat_request("m1");
+        req.headers
+            .push(("Origin".into(), "http://127.0.0.1:8787".into()));
+        assert_eq!(gw.handle(&req, &r, &transport, &secrets).status, 200);
+
+        // IP-literal host is allowed
+        let mut req = get_models();
+        req.headers.push(("Host".into(), "192.168.1.5:8765".into()));
+        assert_eq!(gw.handle(&req, &r, &transport, &secrets).status, 200);
     }
 
     #[test]

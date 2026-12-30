@@ -17,6 +17,9 @@ const settingsState = {
   profilesError: null,
   openrouterStatus: null,
   openrouterError: null,
+  remoteKeys: null,
+  remoteKeysError: null,
+  deployments: [],
   paneNotice: null
 };
 
@@ -55,6 +58,11 @@ const SETTINGS_CATEGORIES = [
     id: "openrouter",
     label: "OpenRouter",
     icon: '<circle cx="12" cy="12" r="9"/><path d="M4 12h16M12 3c2.5 2.4 3.8 5.4 3.8 9S14.5 18.6 12 21c-2.5-2.4-3.8-5.4-3.8-9S9.5 5.4 12 3Z"/>'
+  },
+  {
+    id: "remote",
+    label: "Remote Access",
+    icon: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>'
   },
   {
     id: "about",

@@ -171,6 +171,7 @@ mod tests {
 
     fn candidate(protocol: ProtocolId, base_url: &str) -> Candidate {
         Candidate {
+            key: "d1".to_string(),
             deployment: Deployment::new("model-x", "prov", "prov/model-x"),
             provider: Provider::hosted("Prov", protocol, base_url, Authentication::None),
         }

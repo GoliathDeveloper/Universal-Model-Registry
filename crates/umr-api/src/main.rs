@@ -27,13 +27,19 @@ struct Args {
     registry: Option<PathBuf>,
 
     /// Loopback host to bind (127.0.0.1, ::1 or localhost). Non-loopback hosts
-    /// are refused.
+    /// are refused unless `--allow-remote` is given.
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
 
     /// TCP port to listen on.
     #[arg(long, default_value_t = 8787)]
     port: u16,
+
+    /// Allow binding a non-loopback host. Requires remote-access API keys to be
+    /// configured first (Settings → Remote access / `POST /api/v1/remote-keys`);
+    /// every API request must then present an admin-scope bearer token.
+    #[arg(long)]
+    allow_remote: bool,
 }
 
 /// Resolve the registry file path using the same precedence as the CLI.
@@ -56,12 +62,37 @@ fn resolve_registry(flag: Option<PathBuf>) -> PathBuf {
 fn main() {
     let args = Args::parse();
 
-    if !is_loopback_host(&args.host) {
+    let remote = !is_loopback_host(&args.host);
+    if remote {
+        if !args.allow_remote {
+            eprintln!(
+                "error: refusing to bind non-loopback host '{}' without --allow-remote (loopback addresses are 127.0.0.1, ::1, localhost)",
+                args.host
+            );
+            std::process::exit(2);
+        }
+        // Fail closed: remote exposure requires at least one configured key.
+        let home = std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let keys_path = umr_secrets::remote_keys::default_remote_keys_path(&home);
+        let keys = umr_secrets::remote_keys::RemoteKeyStore::load(&keys_path)
+            .map(|s| s.keys.len())
+            .unwrap_or(0);
+        if keys == 0 {
+            eprintln!(
+                "error: refusing to bind non-loopback host '{}' without remote-access API keys: create a key first in UMR Settings → Remote access (or via the local API: POST /api/v1/remote-keys); key file: {}",
+                args.host,
+                keys_path.display()
+            );
+            std::process::exit(2);
+        }
         eprintln!(
-            "error: refusing to bind non-loopback host '{}': umr-api only supports loopback addresses (127.0.0.1, ::1, localhost) in this build; remote access is not enabled",
-            args.host
+            "note: binding remote host '{}' — every /api/v1 request requires an admin-scope bearer token ({} key(s) configured)",
+            args.host, keys
         );
-        std::process::exit(2);
     }
 
     let registry = resolve_registry(args.registry);
@@ -74,7 +105,11 @@ fn main() {
         }
     };
 
-    let api = Arc::new(Api::new(registry).with_secrets_backend(umr_api::platform_secret_backend()));
+    let api = Arc::new(
+        Api::new(registry)
+            .with_secrets_backend(umr_api::platform_secret_backend())
+            .with_require_auth(remote),
+    );
     println!(
         "umr api listening on {}",
         display_url(&args.host, args.port)

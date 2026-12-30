@@ -144,6 +144,14 @@ impl ApiError {
     fn internal(message: impl Into<String>) -> Self {
         Self::new(500, "server_error", message)
     }
+
+    fn unauthorized(message: impl Into<String>) -> Self {
+        Self::new(401, "authentication_error", message)
+    }
+
+    fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(403, "permission_error", message)
+    }
 }
 
 fn method_not_allowed(allowed: &str) -> ApiError {
@@ -194,6 +202,9 @@ pub struct Api {
     /// Cross-request cache for `GET /analytics/meta` (safe non-secret catalog).
     openrouter_analytics_meta_cache:
         Mutex<Option<umr_usage::openrouter::analytics_client::CachedAnalyticsMeta>>,
+    /// When true (non-loopback bind), every `/api/v1/*` request requires a
+    /// valid admin-scope bearer token from the remote-access key store.
+    require_auth: bool,
 }
 
 impl std::fmt::Debug for Api {
@@ -242,6 +253,7 @@ impl Api {
             openrouter_http: Arc::new(umr_usage::ReqwestBillingHttp::new()),
             secrets_backend: Arc::new(umr_secrets::InMemorySecretStore::new()),
             openrouter_analytics_meta_cache: Mutex::new(None),
+            require_auth: false,
         }
     }
 
@@ -260,6 +272,49 @@ impl Api {
     ) -> Self {
         self.secrets_backend = backend;
         self
+    }
+
+    /// Require a valid admin-scope bearer token on `/api/v1/*` (used when the
+    /// API is bound to a non-loopback address via `--allow-remote`).
+    pub fn with_require_auth(mut self, required: bool) -> Self {
+        self.require_auth = required;
+        self
+    }
+
+    /// Path of the remote-access key store (`<home>/.config/umr/remote-keys.json`).
+    fn remote_keys_path(&self) -> PathBuf {
+        umr_secrets::remote_keys::default_remote_keys_path(&self.home)
+    }
+
+    /// Require a valid admin-scope bearer token for management requests.
+    fn authorize_admin(&self, req: &HttpRequest) -> Result<(), ApiError> {
+        let unauthorized = || {
+            ApiError::unauthorized(
+                "missing or invalid API key (send Authorization: Bearer <token>)",
+            )
+        };
+        let header = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.trim().to_string())
+            .ok_or_else(unauthorized)?;
+        let (scheme, rest) = header.split_once(' ').ok_or_else(unauthorized)?;
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            return Err(unauthorized());
+        }
+        let token = rest.trim();
+        if token.is_empty() {
+            return Err(unauthorized());
+        }
+        let record = umr_secrets::remote_keys::authenticate_at(&self.remote_keys_path(), token)
+            .ok_or_else(unauthorized)?;
+        if record.scope != umr_secrets::remote_keys::KeyScope::Admin {
+            return Err(ApiError::forbidden(
+                "this API key is gateway-scoped; the management API requires an admin key",
+            ));
+        }
+        Ok(())
     }
 
     /// Canonical usage store backing `/api/v1/usage/*`.
@@ -316,6 +371,31 @@ impl Api {
             None => (req.path.as_str(), ""),
         };
 
+        // DNS-rebinding / CSRF hardening: reject foreign Host headers and
+        // foreign-Origin state-changing requests.
+        if let Some(host) = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+            .map(|(_, v)| v.as_str())
+        {
+            if !umr_secrets::remote_keys::host_header_allowed(host) {
+                return error_response(ApiError::forbidden("host header not allowed"));
+            }
+        }
+        if !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS") {
+            if let Some(origin) = req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("origin"))
+                .map(|(_, v)| v.as_str())
+            {
+                if !umr_secrets::remote_keys::origin_header_allowed(origin) {
+                    return error_response(ApiError::forbidden("origin not allowed"));
+                }
+            }
+        }
+
         if let Some((content_type, body)) = assets::static_asset(path) {
             if method != "GET" {
                 return error_response(method_not_allowed("GET"));
@@ -333,6 +413,13 @@ impl Api {
             return error_response(ApiError::not_found(format!("not found: {path}")));
         }
 
+        // When bound remotely, every management API request needs an admin key.
+        if self.require_auth {
+            if let Err(e) = self.authorize_admin(req) {
+                return error_response(e);
+            }
+        }
+
         match self.route_api(&method, path, query, req) {
             Ok(value) => HttpResponse::json(200, &value),
             Err(e) => error_response(e),
@@ -346,6 +433,23 @@ impl Api {
         query: &str,
         req: &HttpRequest,
     ) -> Result<Value, ApiError> {
+        // Remote-access API keys (management UI + remote auth).
+        if path == "/api/v1/remote-keys" {
+            return match method {
+                "GET" => self.list_remote_keys(),
+                "POST" => self.create_remote_key(req),
+                _ => Err(method_not_allowed("GET, POST")),
+            };
+        }
+        if let Some(rest) = path.strip_prefix("/api/v1/remote-keys/") {
+            if !rest.is_empty() && !rest.contains('/') {
+                let id = decode_path_id(rest)?;
+                return match method {
+                    "DELETE" => self.delete_remote_key(&id, req),
+                    _ => Err(method_not_allowed("DELETE")),
+                };
+            }
+        }
         // Static agent-collection action: POST /api/v1/agents/refresh-models
         // must come before the dynamic /api/v1/agents/{id} handling.
         if path == "/api/v1/agents/refresh-models" {
@@ -1105,6 +1209,110 @@ impl Api {
             "gateway_models": models,
             "agents": agents,
         }))
+    }
+
+    // -- Remote access keys ---------------------------------------------------
+
+    /// `GET /api/v1/remote-keys` — list stored remote-access keys (hashes are
+    /// never exposed; plaintext tokens are shown once at creation only).
+    fn list_remote_keys(&self) -> Result<Value, ApiError> {
+        let store = umr_secrets::remote_keys::RemoteKeyStore::load(&self.remote_keys_path())
+            .map_err(map_core_err)?;
+        let keys: Vec<Value> = store
+            .keys
+            .iter()
+            .map(|k| {
+                json!({
+                    "id": k.id,
+                    "label": k.label,
+                    "scope": k.scope.as_str(),
+                    "allow": k.allow,
+                    "created_at": k.created_at,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "keys": keys,
+            "path": self.remote_keys_path().display().to_string(),
+        }))
+    }
+
+    /// `POST /api/v1/remote-keys` — create a remote-access key. The plaintext
+    /// token is returned once in the response and never stored.
+    fn create_remote_key(&self, req: &HttpRequest) -> Result<Value, ApiError> {
+        let body = parse_json_body(req)?;
+        require_confirm(&body)?;
+        let label = required_str(&body, "label")?;
+        let scope_raw = required_str(&body, "scope")?;
+        let scope = umr_secrets::remote_keys::KeyScope::parse(&scope_raw)
+            .ok_or_else(|| ApiError::bad_request("field 'scope' must be 'gateway' or 'admin'"))?;
+        let allow: Option<Vec<String>> = match body.get("allow") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let s = item.as_str().ok_or_else(|| {
+                        ApiError::bad_request("field 'allow' must be an array of deployment ids")
+                    })?;
+                    let s = s.trim();
+                    if !s.is_empty() {
+                        out.push(s.to_string());
+                    }
+                }
+                if out.is_empty() {
+                    None
+                } else {
+                    Some(out)
+                }
+            }
+            Some(_) => {
+                return Err(ApiError::bad_request(
+                    "field 'allow' must be an array of deployment ids",
+                ))
+            }
+        };
+        if scope == umr_secrets::remote_keys::KeyScope::Admin && allow.is_some() {
+            return Err(ApiError::bad_request(
+                "admin-scope keys have unrestricted access; omit 'allow'",
+            ));
+        }
+        let _guard = self.lock_write();
+        let path = self.remote_keys_path();
+        let mut store =
+            umr_secrets::remote_keys::RemoteKeyStore::load(&path).map_err(map_core_err)?;
+        let created = store.create(&label, scope, allow);
+        store.save(&path).map_err(map_core_err)?;
+        self.record_run(
+            "remote_key_create",
+            json!({ "id": created.record.id, "label": created.record.label, "scope": scope.as_str() }),
+        );
+        Ok(json!({
+            "key": {
+                "id": created.record.id,
+                "label": created.record.label,
+                "scope": created.record.scope.as_str(),
+                "allow": created.record.allow,
+                "created_at": created.record.created_at,
+            },
+            "token": created.token,
+            "path": path.display().to_string(),
+        }))
+    }
+
+    /// `DELETE /api/v1/remote-keys/{id}` — revoke a remote-access key.
+    fn delete_remote_key(&self, id: &str, req: &HttpRequest) -> Result<Value, ApiError> {
+        let body = parse_json_body(req)?;
+        require_confirm(&body)?;
+        let _guard = self.lock_write();
+        let path = self.remote_keys_path();
+        let mut store =
+            umr_secrets::remote_keys::RemoteKeyStore::load(&path).map_err(map_core_err)?;
+        if !store.revoke(id) {
+            return Err(ApiError::not_found(format!("remote key '{id}' not found")));
+        }
+        store.save(&path).map_err(map_core_err)?;
+        self.record_run("remote_key_revoke", json!({ "id": id }));
+        Ok(json!({ "revoked": true, "id": id }))
     }
 
     // -- Import -------------------------------------------------------------
@@ -5045,6 +5253,107 @@ mod tests {
             body: vec![],
         });
         assert_eq!(resp.status, 405);
+    }
+
+    #[test]
+    fn remote_keys_crud_and_scope() {
+        let (_dir, api) = setup("remote-keys");
+        let resp = post(
+            &api,
+            "/api/v1/remote-keys",
+            json!({"confirm": true, "label": "laptop", "scope": "gateway", "allow": ["d1", "d1", "d2"]}),
+        );
+        assert_eq!(resp.status, 200, "body: {}", resp.body_string());
+        let v = body_json(&resp);
+        let token = v["token"].as_str().unwrap().to_string();
+        assert!(token.starts_with("umr_"));
+        let id = v["key"]["id"].as_str().unwrap().to_string();
+        assert_eq!(v["key"]["scope"], "gateway");
+        assert_eq!(v["key"]["allow"], json!(["d1", "d2"]));
+
+        let list = get(&api, "/api/v1/remote-keys").body_string();
+        assert!(list.contains("laptop"));
+        assert!(!list.contains(&token), "list must never reveal the token");
+        assert!(!list.contains("token_hash"));
+
+        let resp = post(
+            &api,
+            "/api/v1/remote-keys",
+            json!({"confirm": true, "label": "adm", "scope": "admin", "allow": ["d1"]}),
+        );
+        assert_eq!(resp.status, 400);
+        let resp = post(
+            &api,
+            "/api/v1/remote-keys",
+            json!({"confirm": true, "label": "x", "scope": "root"}),
+        );
+        assert_eq!(resp.status, 400);
+
+        let del = |body: &'static [u8]| HttpRequest {
+            method: "DELETE".into(),
+            path: format!("/api/v1/remote-keys/{id}"),
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: body.to_vec(),
+        };
+        assert_eq!(api.handle(&del(b"{}")).status, 400);
+        assert_eq!(api.handle(&del(br#"{"confirm":true}"#)).status, 200);
+        assert_eq!(api.handle(&del(br#"{"confirm":true}"#)).status, 404);
+    }
+
+    #[test]
+    fn require_auth_enforces_bearer_admin_scope_and_headers() {
+        let (dir, api0) = setup("remote-auth");
+        let reg_path = api0.registry_path().to_path_buf();
+        let api = Api::with_home(&reg_path, &dir.path).with_require_auth(true);
+
+        assert_eq!(get(&api, "/api/v1/summary").status, 401);
+
+        let keys_path = umr_secrets::remote_keys::default_remote_keys_path(&dir.path);
+        let mut store = umr_secrets::remote_keys::RemoteKeyStore::default();
+        let admin = store.create("adm", umr_secrets::remote_keys::KeyScope::Admin, None);
+        let gw = store.create("gw", umr_secrets::remote_keys::KeyScope::Gateway, None);
+        store.save(&keys_path).unwrap();
+
+        let req = |token: Option<&str>| HttpRequest {
+            method: "GET".into(),
+            path: "/api/v1/summary".into(),
+            headers: token
+                .map(|t| vec![("authorization".to_string(), format!("Bearer {t}"))])
+                .unwrap_or_default(),
+            body: vec![],
+        };
+        assert_eq!(api.handle(&req(Some("bogus"))).status, 401);
+        assert_eq!(api.handle(&req(Some(&gw.token))).status, 403);
+        assert_eq!(api.handle(&req(Some(&admin.token))).status, 200);
+
+        // static assets remain reachable (UI login screen) without a token
+        let ui_req = HttpRequest {
+            method: "GET".into(),
+            path: "/".into(),
+            headers: vec![],
+            body: vec![],
+        };
+        assert_eq!(api.handle(&ui_req).status, 200);
+
+        // foreign Host rejected even with a valid admin token
+        let mut host_req = req(Some(&admin.token));
+        host_req
+            .headers
+            .push(("host".into(), "evil.example.com".into()));
+        assert_eq!(api.handle(&host_req).status, 403);
+
+        // foreign Origin on a mutation rejected
+        let req_bad_origin = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/remote-keys".into(),
+            headers: vec![
+                ("content-type".into(), "application/json".into()),
+                ("authorization".into(), format!("Bearer {}", admin.token)),
+                ("origin".into(), "https://evil.example.com".into()),
+            ],
+            body: br#"{"confirm":true,"label":"x","scope":"gateway"}"#.to_vec(),
+        };
+        assert_eq!(api.handle(&req_bad_origin).status, 403);
     }
 
     #[test]

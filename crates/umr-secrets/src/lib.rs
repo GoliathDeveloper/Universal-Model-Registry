@@ -14,6 +14,8 @@ use umr_core::secret::{parse_secret_ref, SecretRef, SecretStore};
 ///
 /// Opt-in via the `keychain` Cargo feature and gated to macOS internally, so
 /// the default build and test run never touch a keychain.
+pub mod remote_keys;
+
 #[cfg(all(feature = "keychain", target_os = "macos"))]
 pub mod keychain;
 

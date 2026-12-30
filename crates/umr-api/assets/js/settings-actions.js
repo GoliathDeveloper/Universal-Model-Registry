@@ -1,10 +1,12 @@
 import { api, errHtml, esc, field, list, settingsWindowMode, toast, umrConfirm } from "./core.js";
 import { showTab } from "./nav.js";
+import { wireRemoteAccessPane } from "./remote-access.js";
 import { pruneUsageData, saveUsageSettings } from "./usage-settings.js";
 import { normalizeSettingsResponse, settingsState } from "./settings-core.js";
 import { mountSettingsPane, setPaneNotice } from "./settings-panes.js";
 
 function wireSettingsPane(pane) {
+  wireRemoteAccessPane(pane);
   // Inline settings toggles (Discovery & Sync, Logging & usage history). The
   // toggle click itself is the confirmation; the API still receives the
   // required `confirm: true` field.

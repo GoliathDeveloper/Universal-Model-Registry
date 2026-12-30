@@ -58,6 +58,9 @@ pub const JS_PROFILES: &str = include_str!("../assets/js/profiles.js");
 /// Bundled UI module `providers.js`.
 pub const JS_PROVIDERS: &str = include_str!("../assets/js/providers.js");
 
+/// Bundled UI module `remote-access.js`.
+pub const JS_REMOTE_ACCESS: &str = include_str!("../assets/js/remote-access.js");
+
 /// Bundled UI module `settings-actions.js`.
 pub const JS_SETTINGS_ACTIONS: &str = include_str!("../assets/js/settings-actions.js");
 
@@ -113,6 +116,7 @@ pub fn static_asset(path: &str) -> Option<(&'static str, &'static str)> {
         "/js/openrouter-reconcile.js" => Some((JS, JS_OPENROUTER_RECONCILE)),
         "/js/profiles.js" => Some((JS, JS_PROFILES)),
         "/js/providers.js" => Some((JS, JS_PROVIDERS)),
+        "/js/remote-access.js" => Some((JS, JS_REMOTE_ACCESS)),
         "/js/settings-actions.js" => Some((JS, JS_SETTINGS_ACTIONS)),
         "/js/settings-core.js" => Some((JS, JS_SETTINGS_CORE)),
         "/js/settings-panes.js" => Some((JS, JS_SETTINGS_PANES)),

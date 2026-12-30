@@ -822,6 +822,29 @@ fn cmd_serve(path: &Path, host: &str, port: u16, allow_remote: bool) -> UmrResul
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
+    // Remote exposure requires configured API keys (fail closed) and bearer
+    // token auth on every gateway request.
+    let remote_auth = if is_loopback_host(host) {
+        None
+    } else {
+        let keys_path = umr_secrets::remote_keys::default_remote_keys_path(&home);
+        let count = umr_secrets::remote_keys::RemoteKeyStore::load(&keys_path)
+            .map(|s| s.keys.len())
+            .unwrap_or(0);
+        if count == 0 {
+            return Err(umr_core::error::Error::Validation(format!(
+                "refusing to bind non-loopback host '{host}' without remote-access API keys: create a key first in UMR Settings → Remote access (or via the local API: POST /api/v1/remote-keys); key file: {}",
+                keys_path.display()
+            )));
+        }
+        eprintln!(
+            "note: binding remote host '{host}' — every gateway request requires a bearer token ({count} key(s) configured)"
+        );
+        Some(umr_gateway::GatewayRemoteAuth {
+            keys_path,
+            required: true,
+        })
+    };
     let ops_path = umr_storage::resolve_operations_db_path(&home);
     let _usage_store = umr_storage::SqliteUsageStore::open(&ops_path).map_err(|e| {
         umr_core::error::Error::operational(format!(
@@ -843,7 +866,7 @@ fn cmd_serve(path: &Path, host: &str, port: u16, allow_remote: bool) -> UmrResul
     let secrets: Arc<dyn SecretStoreBackend> = Arc::new(KeychainSecretStore);
     #[cfg(not(all(feature = "keychain", target_os = "macos")))]
     let secrets: Arc<dyn SecretStoreBackend> = Arc::new(InMemorySecretStore::new());
-    umr_gateway::serve(listener, registry, transport, secrets)
+    umr_gateway::serve_with_auth(listener, registry, transport, secrets, remote_auth)
         .map_err(|e| umr_core::error::Error::operational(format!("gateway server error: {e}")))
 }
 
